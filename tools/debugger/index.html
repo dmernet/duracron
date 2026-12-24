@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DuraCron | Workbench</title>
+  <link rel="stylesheet" href="css/app.css">
+<link rel="stylesheet" href="css/workspace.css"></head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>
+        </div>
+        <div class="brand-text">
+          <strong>DuraCron</strong>
+          <span>Debug Console</span>
+        </div>
+      </div>
+
+      <div class="connect-bar">
+        <div class="conn-field grow">
+          <label for="baseUrl">Instance URL</label>
+          <input id="baseUrl" class="input" type="text" placeholder="http://localhost:8000" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="conn-field token-field">
+          <label for="adminToken">Admin Token</label>
+          <div class="input-group">
+            <input id="adminToken" class="input" type="password" placeholder="ENGINE_ADMIN_TOKEN (optional)" autocomplete="off" spellcheck="false">
+            <button id="toggleToken" class="btn ghost icon-btn" type="button" title="Show / Hide Token">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </div>
+        <label class="remember" title="Stored only in this browser (localStorage)">
+          <input id="rememberToken" type="checkbox"><span>Remember Token</span>
+        </label>
+        <button id="connectBtn" class="btn primary" type="button">Test Connection</button>
+      </div>
+
+      <div class="top-actions">
+        <span id="connPill" class="conn-pill disconnected"><i></i><span id="connText">Disconnected</span></span>
+        <button id="themeBtn" class="btn icon-btn" type="button" title="Toggle light/dark theme">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <aside class="sidebar">
+      <nav id="nav" class="nav"></nav>
+      <div class="sidebar-foot">
+        <div class="foot-line">Static debug tool | no backend</div>
+        <div class="foot-line" id="footInfo">Not connected to an instance</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="wbhead">
+<div class="row gap-6"><button class="btn sm" id="navButton">Menu</button><select id="profiles" class="select sm" aria-label="Profile"></select>
+<select id="manage" class="select sm" aria-label="Manage profiles"><option>Profiles</option><option>Add</option><option>Edit</option><option>Duplicate</option><option>Delete</option></select>
+<span class="mono small" id="server"></span><button class="btn sm warn" id="lock"></button><button class="btn sm" id="disconnect">Disconnect</button><button class="btn sm" id="searchTabs">Find ⌘/Ctrl K</button></div>
+<div id="storageWarning" role="status"></div>
+<div class="row gap-6"><button class="btn sm" id="backTab" aria-label="Back">←</button><button class="btn sm" id="nextTab" aria-label="Forward">→</button>
+<div id="tabstrip"></div><select class="select sm" aria-label="All tabs" id="tablist"></select>
+<select class="select sm" id="tabActions" aria-label="Tab actions"><option>＋</option><option value="api">API</option><option value="webhooks">Webhook</option><option value="database">Database / SQL</option><option value="others">Close others</option><option value="reopen">Reopen</option></select></div></div>
+<aside id="inspect" hidden><div id="sideGrip" aria-label="Resize inspector"></div><button class="btn sm" id="hideInspection">Close inspector</button><div id="inspection"></div></aside>
+<div id="view" class="view"></div>
+    </main>
+
+    <section class="netdock" id="netdock">
+      <div id="dockGrip" aria-label="Resize dock"></div><div class="netdock-head">
+        <button class="net-toggle" id="netToggle" type="button" title="Expand / Collapse request log">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15l6-6 6 6"/></svg>
+        </button>
+        <select class="select sm" id="dockSection" aria-label="Diagnostics"><option>Network</option><option>Console</option><option>Execution</option><option>Problems</option></select>
+<input class="input" id="dockFilter" placeholder="Filter by text, method or status"><label class="small"><input id="background" type="checkbox"> Polling</label>
+        <span id="netCount" class="counter">0</span>
+        <span id="netLast" class="net-summary">No requests yet</span>
+        <span class="spacer"></span>
+        <button id="netClear" class="btn ghost sm" type="button">Clear</button>
+      </div>
+      <div class="netdock-body" id="netBody"></div>
+    </section>
+  </div>
+
+  <div id="drawerRoot"></div>
+  <div id="modalRoot"></div>
+  <div id="toasts" class="toasts"></div>
+
+  <script src="js/core.js"></script>
+  <script src="js/workspace.js"></script><script src="js/editor.js"></script><script src="js/graph.js"></script>
+  <script src="js/views-overview-runs.js"></script>
+  <script src="js/views-tasks.js"></script>
+  <script src="js/views-modules.js"></script>
+  <script src="js/views-tools.js"></script>
+  <script src="js/views-database.js"></script>
+  <script src="js/views-v1.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

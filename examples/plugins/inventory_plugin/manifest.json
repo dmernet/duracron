@@ -1,0 +1,68 @@
+{
+  "plugin_id": "inventory",
+  "name": "Inventory Plugin",
+  "version": "1.0.0",
+  "description": "Example plugin for inventory operations: read-only stock queries and stock updates (with side effects and client_key idempotency)",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [
+    {
+      "method_id": "inventory.query",
+      "name": "Query inventory",
+      "version": "1.0.0",
+      "description": "Query current available stock by SKU; raises a business_error when the SKU does not exist (not retried by default)",
+      "entrypoint": "methods.query_inventory:execute",
+      "input_schema": {
+        "type": "object",
+        "required": ["sku"],
+        "additionalProperties": false,
+        "properties": {
+          "sku": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["sku", "quantity", "available"],
+        "properties": {
+          "sku": { "type": "string" },
+          "quantity": { "type": "integer", "minimum": 0 },
+          "available": { "type": "boolean" }
+        }
+      },
+      "timeout": 10,
+      "retry_policy": { "max_attempts": 1, "delay_seconds": 0 },
+      "idempotency": "none",
+      "side_effect": false
+    },
+    {
+      "method_id": "inventory.update",
+      "name": "Update inventory",
+      "version": "1.0.0",
+      "description": "Adjust stock by delta for a SKU; side_effect=true and idempotency=client_key, so repeated calls with the same idempotency key apply only once",
+      "entrypoint": "methods.update_inventory:execute",
+      "input_schema": {
+        "type": "object",
+        "required": ["sku", "delta"],
+        "additionalProperties": false,
+        "properties": {
+          "sku": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "delta": { "type": "integer" }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "required": ["sku", "quantity", "applied"],
+        "properties": {
+          "sku": { "type": "string" },
+          "quantity": { "type": "integer", "minimum": 0 },
+          "applied": { "type": "boolean" },
+          "previous": { "type": "integer" }
+        }
+      },
+      "timeout": 10,
+      "retry_policy": { "max_attempts": 2, "delay_seconds": 1 },
+      "idempotency": "client_key",
+      "side_effect": true
+    }
+  ]
+}

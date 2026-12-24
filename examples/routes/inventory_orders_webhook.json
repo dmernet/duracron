@@ -1,0 +1,14 @@
+{
+  "name": "Inventory order webhook",
+  "path": "inventory/orders",
+  "http_method": "POST",
+  "task_id": "inventory_webhook",
+  "task_version": "1.0.0",
+  "enabled": true,
+  "config": {
+    "input_mapping": {
+      "sku": { "$request": "body.sku" },
+      "delta": { "$request": "body.delta" }
+    }
+  }
+}

@@ -1,0 +1,72 @@
+{
+  "task_id": "loop_items",
+  "name": "Loop over items",
+  "version": "1.0.0",
+  "description": "for_each loop over input.items; each iteration reshapes loop.item / loop.index and the loop output aggregates all iteration results.",
+  "input_schema": {
+    "type": "object",
+    "required": ["items"],
+    "properties": {
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "required": ["value"],
+          "properties": { "value": { "type": "number" } }
+        }
+      }
+    }
+  },
+  "entry_node_id": "start",
+  "trigger_types": ["api"],
+  "nodes": [
+    { "node_id": "start", "node_type": "start", "config": {} },
+    {
+      "node_id": "each_item",
+      "node_type": "loop",
+      "config": {
+        "mode": "for_each",
+        "collection": { "$ref": "input.items" },
+        "item_variable": "item",
+        "index_variable": "index",
+        "max_iterations": 50
+      }
+    },
+    {
+      "node_id": "transform_item",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": { "item": { "$ref": "loop.item" }, "index": { "$ref": "loop.index" } },
+          "mapping": { "value": "item.value", "position": "index" }
+        }
+      }
+    },
+    {
+      "node_id": "summarize",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": { "$ref": "nodes.each_item.output" },
+          "mapping": { "count": "count", "processed": "items" }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": { "output_mapping": { "summary": { "$ref": "nodes.summarize.output" } } }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "each_item" },
+    { "source": "each_item", "source_port": "body", "target": "transform_item", "target_port": "in" },
+    { "source": "transform_item", "source_port": "out", "target": "each_item", "target_port": "body_return" },
+    { "source": "each_item", "source_port": "done", "target": "summarize", "target_port": "in" },
+    { "source": "summarize", "source_port": "out", "target": "end", "target_port": "in" }
+  ]
+}

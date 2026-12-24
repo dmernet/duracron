@@ -1,0 +1,6 @@
+# Inventory Plugin example dependencies.
+# DuraCron never runs pip at runtime: any package listed here must already be
+# installed in the Engine image / deployment environment, otherwise enabling
+# the plugin fails with PLUGIN_LOAD_FAILED (missing requirements).
+# This example uses only the Python standard library and the Engine host API,
+# so no third-party requirement is declared.
