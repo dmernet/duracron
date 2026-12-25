@@ -8,7 +8,7 @@ from app.methods.builtin.misc import (
     DbExecuteMethod,
     DbQueryMethod,
     DelayMethod,
-    JsonTransformMethod,
+    FieldMapping, JsonTransformMethod,
     LogMethod,
 )
 from app.methods.builtin.waits import DelayMethodV11, WaitForSignalMethod
@@ -26,10 +26,14 @@ def build_builtin_methods(business: BusinessDataAccess, http_timeout: float = 30
         DelayMethod(),
         DelayMethodV11(settings),
         WaitForSignalMethod(settings),
-        JsonTransformMethod(),
-        DbQueryMethod(business),
+        JsonTransformMethod(), FieldMapping(),
+        DbQueryMethod(business, settings),
         DbExecuteMethod(business),
     ]
     if settings is not None:
+        from .files import FileAction
+        from .outbound import Outbound
+        methods.extend(FileAction(settings,op) for op in ("info","exists","list","move","copy","delete"))
+        methods.append(Outbound(settings,http_timeout))
         methods.extend(build_core_methods(settings))
     return methods

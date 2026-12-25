@@ -6,8 +6,11 @@ import time
 from contextlib import ExitStack
 from typing import Optional
 
+from sqlalchemy import text
+
 from app.core.config import Settings
 from app.core.logging import get_logger, kv, setup_logging
+from app.core.utils import now_ts, ts_to_iso
 from app.artifacts import ArtifactService
 from app.bundles import BundleService
 from app.execution.builtin.backend import BuiltinExecutionBackend
@@ -62,6 +65,8 @@ class Engine:
         self.db = self._track(factories.database(self.settings.database_url))
         self.db.create_all()  # idempotent schema check (alembic migrations are additive)
         self.business = self._track(factories.business(self.settings.business_database_url))
+        if hasattr(self.business, "plan_temp_bytes"):
+            self.business.plan_temp_bytes = self.settings.business_plan_temp_bytes
         self.rate_limit = self._track(factories.rate_limit())
         self.registry = MethodRegistry(self.db)
         self.registry.register_builtins(
@@ -92,6 +97,8 @@ class Engine:
             self.db, self.settings, self.plugin_manager, self.task_service,
             self.route_service, self.schedule_service, self.registry,
         )
+        from app.bundle_plans import PlanCoordinator
+        self.bundle_service.plans = PlanCoordinator(self.bundle_service, self.business)
         self.test_runner = TestRunner(self.db, self.settings)
         self.worker_pool = WorkerPool(self.backend, self.settings, self.registry,
                                       secret_service=self.secret_service,
@@ -100,6 +107,11 @@ class Engine:
         self.recovery = RecoveryService(self.backend, self.settings)
         self.started = False
         self._maintenance_task = None
+        self._maintenance = {
+            name: {"last_success_at": None, "last_failure_at": None, "failures": 0,
+                   "running": False, "last_duration_ms": None, "last_error_type": None}
+            for name in ("streams", "artifacts", "retention", "deliveries")
+        }
 
     # ------------------------------------------------------------------
     async def startup(self) -> None:
@@ -124,8 +136,11 @@ class Engine:
         # 0) verify the secret store decrypts with the configured key (fail before serving)
         await asyncio.to_thread(self.secret_service.startup_verify)
         # 1) load enabled plugins (failures are recorded per plugin and never block startup)
+        await asyncio.to_thread(self.plugin_manager.moves.reconcile)
         await asyncio.to_thread(self.plugin_manager.load_enabled_plugins)
         # 2) startup recovery before workers start claiming jobs
+        await asyncio.to_thread(self.bundle_service.plans.recover)
+        await asyncio.to_thread(self.backend.streams.sweep)
         await asyncio.to_thread(self.recovery.run_once)
         # 3) workers, periodic recovery, scheduler
         await self.worker_pool.start()
@@ -137,37 +152,93 @@ class Engine:
         logger.info("DuraCron started %s", kv({"workers": self.worker_pool.worker_ids}))
 
     async def _maintenance_loop(self) -> None:
-        sweep_interval = max(1.0, float(self.settings.artifact_sweep_interval_seconds))
-        retention_interval = max(1.0, float(self.settings.retention_sweep_interval_seconds))
-        deliver_interval = 1.0
-        import time as _time
-        last_sweep = _time.time()
-        last_retention = _time.time()
-        last_deliver = _time.time()
-        while True:
-            try:
-                await asyncio.sleep(1.0)
-                now = _time.time()
-                if now - last_sweep >= sweep_interval:
-                    last_sweep = now
-                    await asyncio.to_thread(self.artifact_service.sweep)
-                if now - last_retention >= retention_interval:
-                    last_retention = now
-                    from app.stats import run_retention
-                    await asyncio.to_thread(run_retention, self.db, self.settings, self.artifact_service)
-                if now - last_deliver >= deliver_interval:
-                    last_deliver = now
-                    await asyncio.to_thread(self.notification_service.deliver_due)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                logger.exception("maintenance sweep failed")
+        from functools import partial
+        from app.stats import run_retention
+
+        async def periodic(name, interval, callback):
+            loop = asyncio.get_running_loop()
+            state = self._maintenance[name]
+            period = max(0.05, float(interval))
+            next_at = loop.time() + period
+            while True:
+                delay = next_at - loop.time()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                # Advance past missed periods instead of bursting overlapping passes.
+                now = loop.time()
+                while next_at <= now:
+                    next_at += period
+                state["running"] = True
+                started = time.monotonic()
+                work = loop.run_in_executor(None, callback)
+                try:
+                    await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    # Do not dispose storage while a maintenance thread is using it.
+                    await asyncio.gather(work, return_exceptions=True)
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    state["failures"] += 1
+                    state["last_failure_at"] = now_ts()
+                    state["last_error_type"] = type(exc).__name__
+                    logger.exception("maintenance failed: %s", name)
+                else:
+                    state["last_success_at"] = now_ts()
+                    state["last_error_type"] = None
+                finally:
+                    state["running"] = False
+                    state["last_duration_ms"] = round((time.monotonic() - started) * 1000, 3)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(periodic("streams", 1, self.backend.streams.sweep))
+            group.create_task(periodic("artifacts", self.settings.artifact_sweep_interval_seconds,
+                                       self.artifact_service.sweep))
+            group.create_task(periodic("retention", self.settings.retention_sweep_interval_seconds,
+                                       partial(run_retention, self.db, self.settings, self.artifact_service)))
+            group.create_task(periodic("deliveries", 1, self.notification_service.deliver_due))
+
+    def maintenance_status(self) -> dict:
+        """Per-operation maintenance state and delivery backlog signals (no payloads)."""
+        now = now_ts()
+        tasks = {}
+        for name, state in self._maintenance.items():
+            tasks[name] = {
+                "running": bool(state["running"]),
+                "failures": int(state["failures"] or 0),
+                "last_success_at": ts_to_iso(state["last_success_at"]),
+                "last_failure_at": ts_to_iso(state["last_failure_at"]),
+                "last_duration_ms": state["last_duration_ms"],
+                "last_error_type": state["last_error_type"],
+            }
+        oldest_due_age = None
+        active_claims = 0
+        try:
+            with self.db.read() as conn:
+                row = conn.execute(text(
+                    "SELECT min(CASE WHEN available_at <= :now THEN available_at END),"
+                    " coalesce(sum(CASE WHEN attempts > 0 AND available_at > :now THEN 1 ELSE 0 END), 0)"
+                    " FROM notification_deliveries WHERE status IN ('pending','failed')"
+                ), {"now": now}).first()
+            if row is not None:
+                if row[0] is not None:
+                    oldest_due_age = round(max(0.0, now - float(row[0])), 3)
+                active_claims = int(row[1] or 0)
+        except Exception:  # noqa: BLE001
+            logger.exception("maintenance status query failed")
+        return {
+            "tasks": tasks,
+            "oldest_due_age_seconds": oldest_due_age,
+            "active_claims": active_claims,
+        }
 
     async def shutdown(self) -> None:
         if self._closed:
             return
         self._closed = True
         logger.info("shutting down DuraCron")
+        self.notification_service.stopping.set()
+        if self.started:
+            await self.backend.streams.drain()
         try:
             if self._maintenance_task is not None:
                 self._maintenance_task.cancel()

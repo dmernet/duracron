@@ -1,0 +1,4 @@
+interface:
+  display_name: "DuraCron Review"
+  short_description: "Review DuraCron contracts, performance and recovery"
+  default_prompt: "Use $duracron-review to review DuraCron, verify high-impact findings and report coverage gaps."

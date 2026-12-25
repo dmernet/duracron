@@ -1046,6 +1046,11 @@ function runDrawerHtml(data, d) {
             <span class="node-card-id">${esc(n.node_id)}</span>
             <span class="chip">${esc(NODE_TYPE_LABELS[n.node_type] || n.node_type)}</span>
             ${badge(n.status)}
+            ${n.node_type?.startsWith('condition.') && n.output?.port ? '<span class="chip">Branch ' + esc(n.output.port) + '</span>' : ''}
+            ${n.node_type === 'loop' ? '<span class="chip">' + esc(
+              (n.output?.exit_reason || n.progress?.phase || n.status) + ' · ' +
+              (n.output?.count ?? n.progress?.count ?? '–') + ' / ' +
+              (n.input?.max_iterations ?? n.progress?.limit ?? '–')) + '</span>' : ''}
             ${n.scope_key && n.scope_key !== 'root' ? `<span class="chip mono" title="scope_key">${esc(n.scope_key)}</span>` : ''}
             <div class="node-card-meta">
               <span>Attempt #${esc(String(n.attempt || 0))}</span>
@@ -1118,6 +1123,8 @@ function runDrawerHtml(data, d) {
         <div class="detail-panel">
           <div class="kv-list">
             ${runSummaryCell('Committed', run.response_committed ? badge('success', 'Submitted') : '<span class="muted small">Not submitted</span>')}
+            ${runSummaryCell('Mode',esc(run.response_body_mode || 'json'))}
+            ${run.stream ? runSummaryCell('Stream',esc(run.stream.state+' / '+run.stream.byte_count+' bytes / '+run.stream.event_count+' events')) : ''}
             ${runSummaryCell('Origin', esc(run.response_source || '-'))}
             ${runSummaryCell('HTTP Status code', esc(run.response_status_code !== null && run.response_status_code !== undefined ? String(run.response_status_code) : '-'))}
             ${runSummaryCell('Committed at', esc(run.response_committed_at ? fmtDate(run.response_committed_at) : '-'))}

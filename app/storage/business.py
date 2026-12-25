@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.core.errors import EngineError, METHOD_BUSINESS_ERROR
+from app.core.utils import compact_json_bytes
 
 _QUERY_START = re.compile(r"^\s*(SELECT|WITH)\b", re.IGNORECASE)
 _EXECUTE_START = re.compile(r"^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE\s+TABLE|CREATE\s+(UNIQUE\s+)?INDEX)\b", re.IGNORECASE)
@@ -37,7 +38,16 @@ class BusinessDataAccess(ABC):
         """Run a single write statement; returns {'row_count': n, 'last_insert_id': id}."""
 
 
-class SqliteBusinessAdapter(BusinessDataAccess):
+from app.storage.business_plan import BusinessPlans
+
+
+def protect_internal(action, first, second, db, trigger):
+    if any((name or "").lower().startswith("dc_bundle_") for name in (first,second)):
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_OK
+
+
+class SqliteBusinessAdapter(BusinessPlans, BusinessDataAccess):
     def __init__(self, path: str) -> None:
         self.path = path
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +77,9 @@ class SqliteBusinessAdapter(BusinessDataAccess):
         return list(params)
 
     def query(self, sql: str, params: Optional[list] = None) -> dict:
+        return self.query_bounded(sql, params, None)
+
+    def query_bounded(self, sql, params, budget, check_cancelled=None):
         if not isinstance(sql, str) or not sql.strip():
             raise EngineError(METHOD_BUSINESS_ERROR, "sql must be a non-empty string", details=[{"field": "sql"}])
         s = _strip_sql(sql)
@@ -80,9 +93,23 @@ class SqliteBusinessAdapter(BusinessDataAccess):
         with self._lock:
             conn = self._connect()
             try:
+                conn.set_authorizer(protect_internal)
                 cur = conn.execute(s, args)
-                rows = [dict(r) for r in cur.fetchall()]
                 cols = [d[0] for d in (cur.description or [])]
+                rows = []
+                size = compact_json_bytes({"rows": [], "row_count": 0, "columns": cols}) if budget is not None else 0
+                for row in cur:
+                    if check_cancelled:
+                        check_cancelled()
+                    item = dict(row)
+                    if budget is not None:
+                        size += compact_json_bytes(item) + int(bool(rows))
+                        total = size + len(str(len(rows) + 1)) - 1
+                        if total > budget:
+                            from app.methods.base import MethodBusinessError
+                            raise MethodBusinessError("NODE_OUTPUT_TOO_LARGE", "Node output exceeds the inline output budget",
+                                                      [{"size_bytes": total, "limit": budget}])
+                    rows.append(item)
                 return {"rows": rows, "row_count": len(rows), "columns": cols}
             except sqlite3.Error as exc:
                 raise EngineError(METHOD_BUSINESS_ERROR, f"SQL query failed: {exc}", details=[{"field": "sql"}]) from exc
@@ -103,6 +130,7 @@ class SqliteBusinessAdapter(BusinessDataAccess):
         with self._lock:
             conn = self._connect()
             try:
+                conn.set_authorizer(protect_internal)
                 cur = conn.execute(s, args)
                 return {"row_count": cur.rowcount, "last_insert_id": cur.lastrowid}
             except sqlite3.Error as exc:

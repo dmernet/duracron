@@ -5,8 +5,8 @@ import asyncio
 import json
 import threading
 import uuid
-from dataclasses import asdict, dataclass
-from typing import Protocol
+from dataclasses import asdict, dataclass, field
+from typing import Callable, Protocol
 
 from app.methods.base import MethodCancelled, MethodContext, MethodResult
 
@@ -110,9 +110,20 @@ class InvocationHost:
     def log(self, level, message, redaction):
         return self._call(self._ctx.node_log_sink, level, message, redaction)
 
-    def context_for(self, request: Invocation) -> MethodContext:
+    def context_for(self, request: Invocation, index=None) -> MethodContext:
+        from app.assets import AssetURLs
+        from types import SimpleNamespace
         ctx = self._ctx
+        assets = None
+        if ctx.asset_settings:
+            urls = AssetURLs(ctx.asset_settings, request.ref, index or {})
+            assets = SimpleNamespace(url=lambda name: self._call(urls.url, name))
         return MethodContext(
+            assets=assets, stream=ctx.stream,
+            open_artifact_reader=(lambda aid: self._call(ctx.open_artifact_reader, aid))
+                if ctx.open_artifact_reader else None,
+            stage_artifact=(lambda name, mime: self._call(ctx.stage_artifact, name, mime))
+                if ctx.stage_artifact else None,
             **request.context, timeout=request.timeout_seconds, cancel_event=ctx.cancel_event,
             _started_at=ctx._started_at, redaction=ctx.redaction, secret_refs=ctx.secret_refs,
             secret_resolver=self.resolve_secret if ctx.secret_resolver else None,
@@ -122,11 +133,31 @@ class InvocationHost:
         )
 
 
+@dataclass(frozen=True)
+class FunctionCall:
+    """Immutable inputs for one pure Function evaluation outside a transaction."""
+
+    binding: dict
+    args: tuple
+    metadata: dict = field(default_factory=dict)
+    cancelled: Callable[[], bool] | None = None
+    remaining_budget: int | None = None
+
+    def to_dict(self):
+        return {
+            "binding": json_copy(self.binding),
+            "args": json_copy(list(self.args)),
+            "metadata": json_copy(self.metadata),
+            "remaining_budget": self.remaining_budget,
+        }
+
+
 class PluginExecutionBackend(Protocol):
     def load(self, package: PackageRef) -> None: ...
     def get_methods(self, key: PluginKey) -> tuple[MethodDescriptor, ...]: ...
     async def execute(self, request: Invocation, host: InvocationHost) -> InvocationResult: ...
     def cancel(self, invocation_id: str) -> None: ...
+    def evaluate_function(self, call: FunctionCall) -> object: ...
     def unload(self, key: PluginKey) -> None: ...
     async def shutdown(self) -> None: ...
 

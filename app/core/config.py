@@ -120,6 +120,12 @@ class Settings:
     max_concurrent_runs: int = 10
     default_timeout: int = 300
     http_timeout_seconds: float = 30.0
+    response_text_max_bytes: int = 1048576
+    response_binary_max_bytes: int = 1048576
+    asset_base_url: str = ""
+    asset_active_content: bool = False
+    public_base_url: str = ""
+    redirect_origins_json: str = "[]"
     response_timeout_seconds: float = 10.0
     max_plugin_zip_bytes: int = 52428800
     worker_count: int = 2
@@ -192,6 +198,9 @@ class Settings:
     run_retention_days: int = 0
     retention_sweep_interval_seconds: int = 3600
 
+    # --- document 16: capability bundles ----------------------------------------
+    business_plan_temp_bytes: int = 64 * 1024 * 1024
+
     # --- document 17: script methods & work directories ---
     enable_script_methods: bool = False
     script_timeout_seconds: int = 300
@@ -212,6 +221,12 @@ class Settings:
         validate_files(self.database_url, self.business_database_url)
 
     def __post_init__(self) -> None:
+        from app.assets import origin
+        public, assets = origin(self.public_base_url), origin(self.asset_base_url)
+        if self.asset_active_content and (not public or not assets or public == assets):
+            raise ValueError("Active assets require a separate static origin")
+        if min(self.response_text_max_bytes, self.response_binary_max_bytes) <= 0:
+            raise ValueError("Response limits must be positive")
         self.data_dir = str(Path(self.data_dir))
         self.plugin_dir = str(Path(self.plugin_dir))
         if not self.business_database_url:
@@ -272,6 +287,12 @@ class Settings:
             max_concurrent_runs=_env_int("ENGINE_MAX_CONCURRENT_RUNS", 10),
             default_timeout=_env_int("ENGINE_DEFAULT_TIMEOUT", 300),
             http_timeout_seconds=_env_float("ENGINE_HTTP_TIMEOUT_SECONDS", 30.0),
+            response_text_max_bytes=_env_int("ENGINE_RESPONSE_TEXT_MAX_BYTES", 1048576),
+            response_binary_max_bytes=_env_int("ENGINE_RESPONSE_BINARY_MAX_BYTES", 1048576),
+            asset_base_url=_env_str("ENGINE_ASSET_BASE_URL", ""),
+            asset_active_content=_env_bool("ENGINE_ASSET_ACTIVE_CONTENT", False),
+            public_base_url=_env_str("ENGINE_PUBLIC_BASE_URL", ""),
+            redirect_origins_json=_env_str("ENGINE_REDIRECT_ORIGINS_JSON", "[]"),
             response_timeout_seconds=_env_float("ENGINE_RESPONSE_TIMEOUT_SECONDS", 10.0),
             max_plugin_zip_bytes=_env_int("ENGINE_MAX_PLUGIN_ZIP_BYTES", 52428800),
             worker_count=_env_int("ENGINE_WORKER_COUNT", 2),
@@ -322,6 +343,7 @@ class Settings:
             script_workdir=_env_str("ENGINE_SCRIPT_WORKDIR", ""),
             script_env_allowlist=_env_str("ENGINE_SCRIPT_ENV_ALLOWLIST", "PATH,LANG,TZ"),
             python_executable=_env_str("ENGINE_PYTHON_EXECUTABLE", ""),
+            business_plan_temp_bytes=_strict_int("ENGINE_BUSINESS_PLAN_TEMP_BYTES", 64 * 1024 * 1024, 0),
         )
         return s
 

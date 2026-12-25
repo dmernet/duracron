@@ -18,84 +18,78 @@ PLUGIN_STATUSES = ["uploaded", "enabled", "disabled", "failed", "uninstalled"]
 DELIVERY_STATUSES = ["pending", "failed", "delivered", "dead"]
 
 
-def _count(db: DatabaseBackend, sql: str, params: Optional[dict] = None) -> int:
-    with db.read() as conn:
-        return int(conn.execute(text(sql), params or {}).fetchone()._mapping["c"])
-
-
 def compute_stats(db: DatabaseBackend, settings: Any, worker_pool: Any = None) -> dict:
     from app.runtime import queue_info
 
     now = now_ts()
-    runs_total = _count(db, "SELECT COUNT(*) AS c FROM runs")
-    by_status = {s: 0 for s in RUN_STATUSES}
+    by_status = dict.fromkeys(RUN_STATUSES, 0)
+    last_24h = dict.fromkeys(("total", "success", "failed", "cancelled", "interrupted"), 0)
     with db.read() as conn:
-        rows = conn.execute(text("SELECT status, COUNT(*) AS c FROM runs GROUP BY status")).fetchall()
-        for r in rows:
-            by_status[r._mapping["status"]] = int(r._mapping["c"])
-    last_24h = {
-        "total": _count(db, "SELECT COUNT(*) AS c FROM runs WHERE created_at >= :n", {"n": now - 86400}),
-        "success": _count(db, "SELECT COUNT(*) AS c FROM runs WHERE created_at >= :n AND status='success'",
-                          {"n": now - 86400}),
-        "failed": _count(db, "SELECT COUNT(*) AS c FROM runs WHERE created_at >= :n AND status='failed'",
-                         {"n": now - 86400}),
-        "cancelled": _count(db, "SELECT COUNT(*) AS c FROM runs WHERE created_at >= :n AND status='cancelled'",
-                            {"n": now - 86400}),
-        "interrupted": _count(db, "SELECT COUNT(*) AS c FROM runs WHERE created_at >= :n AND status='interrupted'",
-                              {"n": now - 86400}),
-    }
-    versions = {s: 0 for s in TASK_VERSION_STATUSES}
-    with db.read() as conn:
-        rows = conn.execute(text("SELECT status, COUNT(*) AS c FROM task_versions GROUP BY status")).fetchall()
-        for r in rows:
-            versions[r._mapping["status"]] = int(r._mapping["c"])
-    plugin_versions = {s: 0 for s in PLUGIN_STATUSES}
-    with db.read() as conn:
-        rows = conn.execute(text("SELECT status, COUNT(*) AS c FROM plugin_versions GROUP BY status")).fetchall()
-        for r in rows:
-            plugin_versions[r._mapping["status"]] = int(r._mapping["c"])
+        for status, count, recent in conn.execute(text(
+            "SELECT status,count(*),sum(created_at>=:cut) FROM runs GROUP BY status"), {"cut": now - 86400}):
+            by_status[status] = count
+            last_24h["total"] += recent
+            if status in last_24h:
+                last_24h[status] = recent
+        runs_total = sum(by_status.values())
+        def counts(table, keys):
+            values = dict.fromkeys(keys, 0)
+            values.update(conn.execute(text(f"SELECT status,count(*) FROM {table} GROUP BY status")).all())
+            return values
+
+        def enabled(table):
+            total, enabled_count = conn.execute(text(
+                f"SELECT count(*),count(*) FILTER (WHERE enabled=1) FROM {table}")).one()
+            return {"total": total, "enabled": enabled_count}
+
+        versions = counts("task_versions", TASK_VERSION_STATUSES)
+        plugins = counts("plugin_versions", PLUGIN_STATUSES)
+        tasks = conn.scalar(text("SELECT count(*) FROM tasks"))
+        routes = enabled("routes")
+        schedules = enabled("schedules")
+        methods = counts("method_registry", ("available", "disabled"))
+        total, size = conn.execute(text("SELECT count(*),coalesce(sum(size_bytes),0)"
+                                        " FROM artifacts WHERE expires_at>:now"), {"now": now}).one()
     qi = queue_info(db, settings, worker_pool)
-    artifacts_total = _count(db, "SELECT COUNT(*) AS c FROM artifacts WHERE expires_at > :n", {"n": now})
-    artifacts_bytes = _count(db, "SELECT COALESCE(SUM(size_bytes),0) AS c FROM artifacts WHERE expires_at > :n",
-                             {"n": now})
     return {
         "runs": {"total": runs_total, "by_status": by_status, "last_24h": last_24h},
-        "tasks": {"total": _count(db, "SELECT COUNT(*) AS c FROM tasks"), "versions": versions},
-        "routes": {
-            "total": _count(db, "SELECT COUNT(*) AS c FROM routes"),
-            "enabled": _count(db, "SELECT COUNT(*) AS c FROM routes WHERE enabled=1"),
-        },
-        "schedules": {
-            "total": _count(db, "SELECT COUNT(*) AS c FROM schedules"),
-            "enabled": _count(db, "SELECT COUNT(*) AS c FROM schedules WHERE enabled=1"),
-        },
-        "plugins": {"versions_by_status": plugin_versions},
-        "methods": {
-            "available": _count(db, "SELECT COUNT(*) AS c FROM method_registry WHERE status='available'"),
-            "disabled": _count(db, "SELECT COUNT(*) AS c FROM method_registry WHERE status='disabled'"),
-        },
-        "queue": {"pending_jobs": qi["pending_jobs"], "running_jobs": qi["running_jobs"],
-                  "active_runs": qi["active_runs"]},
-        "artifacts": {"total": artifacts_total, "bytes": artifacts_bytes},
+        "tasks": {"total": tasks, "versions": versions},
+        "routes": routes, "schedules": schedules,
+        "plugins": {"versions_by_status": plugins},
+        "methods": {key: methods[key] for key in ("available", "disabled")},
+        "queue": {key: qi[key] for key in ("pending_jobs", "running_jobs", "active_runs")},
+        "artifacts": {"total": total, "bytes": size},
     }
 
 
 def render_metrics(db: DatabaseBackend, settings: Any) -> str:
-    stats = compute_stats(db, settings)
+    with db.read() as conn:
+        def grouped(table):
+            return dict(conn.execute(text(f"SELECT status,count(*) FROM {table} GROUP BY status")).all())
+
+        runs = grouped("runs")
+        plugins = grouped("plugin_versions")
+        jobs = grouped("execution_jobs")
+        deliveries = grouped("notification_deliveries")
+        active = conn.scalar(text("SELECT count(*) FROM runs WHERE coalesce(run_kind,'production')='production'"
+                                  " AND status IN ('pending','running','waiting','cancelling')"))
+        tasks = conn.scalar(text("SELECT count(*) FROM tasks"))
+        size = conn.scalar(text("SELECT coalesce(sum(size_bytes),0) FROM artifacts WHERE expires_at>:now"),
+                           {"now": now_ts()})
     lines: list[str] = []
     lines.append("# HELP duracron_runs_total Run count by status")
     lines.append("# TYPE duracron_runs_total gauge")
     for s in RUN_STATUSES:
-        lines.append(f'duracron_runs_total{{status="{s}"}} {stats["runs"]["by_status"][s]}')
+        lines.append(f'duracron_runs_total{{status="{s}"}} {runs.get(s, 0)}')
     lines.append("# HELP duracron_runs_active Active production run count")
     lines.append("# TYPE duracron_runs_active gauge")
-    lines.append(f"duracron_runs_active {stats['queue']['active_runs']}")
+    lines.append(f"duracron_runs_active {active}")
     lines.append("# HELP duracron_jobs_pending Pending job count")
     lines.append("# TYPE duracron_jobs_pending gauge")
-    lines.append(f"duracron_jobs_pending {stats['queue']['pending_jobs']}")
+    lines.append(f"duracron_jobs_pending {jobs.get('pending', 0)}")
     lines.append("# HELP duracron_jobs_running Running job count")
     lines.append("# TYPE duracron_jobs_running gauge")
-    lines.append(f"duracron_jobs_running {stats['queue']['running_jobs']}")
+    lines.append(f"duracron_jobs_running {jobs.get('running', 0)}")
     lines.append("# HELP duracron_queue_paused Queue paused flag")
     lines.append("# TYPE duracron_queue_paused gauge")
     lines.append(f"duracron_queue_paused {1 if get_flag(db, QUEUE_PAUSED) else 0}")
@@ -104,19 +98,19 @@ def render_metrics(db: DatabaseBackend, settings: Any) -> str:
     lines.append(f"duracron_scheduler_paused {1 if get_flag(db, SCHEDULER_PAUSED) else 0}")
     lines.append("# HELP duracron_tasks_total Task count")
     lines.append("# TYPE duracron_tasks_total gauge")
-    lines.append(f"duracron_tasks_total {stats['tasks']['total']}")
+    lines.append(f"duracron_tasks_total {tasks}")
     lines.append("# HELP duracron_plugins_total Plugin version count by status")
     lines.append("# TYPE duracron_plugins_total gauge")
     for s in PLUGIN_STATUSES:
-        lines.append(f'duracron_plugins_total{{status="{s}"}} {stats["plugins"]["versions_by_status"][s]}')
+        lines.append(f'duracron_plugins_total{{status="{s}"}} {plugins.get(s, 0)}')
     lines.append("# HELP duracron_notification_deliveries Delivery count by status")
     lines.append("# TYPE duracron_notification_deliveries gauge")
     for s in DELIVERY_STATUSES:
-        c = _count(db, "SELECT COUNT(*) AS c FROM notification_deliveries WHERE status=:s", {"s": s})
+        c = deliveries.get(s, 0)
         lines.append(f'duracron_notification_deliveries{{status="{s}"}} {c}')
     lines.append("# HELP duracron_artifact_bytes Total unexpired artifact bytes")
     lines.append("# TYPE duracron_artifact_bytes gauge")
-    lines.append(f"duracron_artifact_bytes {stats['artifacts']['bytes']}")
+    lines.append(f"duracron_artifact_bytes {size}")
     lines.append("")
     return "\n".join(lines)
 
@@ -128,23 +122,29 @@ def run_retention(db: DatabaseBackend, settings: Any, artifact_service: Any) -> 
         return 0
     cutoff = now_ts() - days * 86400
     removed = 0
-    while removed < 200:
-        with db.read() as conn:
-            row = conn.execute(
-                text("SELECT run_id FROM runs WHERE status IN ('success','failed','cancelled')"
-                     " AND finished_at < :cut ORDER BY finished_at ASC LIMIT 1"),
-                {"cut": cutoff},
-            ).fetchone()
-        if row is None:
-            break
-        rid = row._mapping["run_id"]
+    with db.read() as conn:
+        candidates = conn.scalars(text(
+            "SELECT run_id FROM runs WHERE status IN ('success','failed','cancelled')"
+            " AND finished_at < :cut ORDER BY finished_at,run_id LIMIT 200"), {"cut": cutoff}).all()
+    for rid in candidates:
         with db.transaction() as conn:
+            if not conn.scalar(text(
+                "SELECT 1 FROM runs WHERE run_id=:rid AND status IN ('success','failed','cancelled')"
+                " AND finished_at < :cut"), {"rid": rid, "cut": cutoff}):
+                continue
             # cascade order: deliveries referencing events, then events, then other rows
             conn.execute(text("DELETE FROM notification_deliveries WHERE event_id IN"
                               " (SELECT id FROM execution_events WHERE run_id=:rid)"), {"rid": rid})
+            stream_ids = conn.execute(text("SELECT stream_id FROM stream_sessions WHERE run_id=:rid"),
+                                      {"rid": rid}).scalars().all()
+            if stream_ids:
+                conn.execute(text("DELETE FROM stream_events WHERE stream_id IN"
+                                  " (SELECT stream_id FROM stream_sessions WHERE run_id=:rid)"), {"rid": rid})
+                conn.execute(text("DELETE FROM stream_sessions WHERE run_id=:rid"), {"rid": rid})
             # execution_jobs references node_executions, so delete jobs first
             for table in ("execution_jobs", "node_executions", "execution_checkpoints",
-                          "execution_events", "node_logs", "run_signals"):
+                          "execution_events", "node_logs", "log_usage", "run_signals",
+                          "debug_test_runs", "run_definitions"):
                 conn.execute(text(f"DELETE FROM {table} WHERE run_id=:rid"), {"rid": rid})
             art_rows = conn.execute(text("SELECT artifact_id FROM artifacts WHERE run_id=:rid"), {"rid": rid}).fetchall()
             # Mark first so interrupted or failed file removal can be retried by sweep().

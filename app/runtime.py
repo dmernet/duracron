@@ -19,10 +19,17 @@ ACTIVE_RUN_STATUSES = ("pending", "running", "waiting", "cancelling")
 
 def get_flag(db: DatabaseBackend, key: str) -> bool:
     with db.read() as conn:
-        row = conn.execute(text("SELECT value_json FROM runtime_flags WHERE key=:k"), {"k": key}).fetchone()
+        return get_flag_tx(conn, key)
+
+
+def get_flag_tx(conn, key: str) -> bool:
+    row = conn.execute(text("SELECT value_json FROM runtime_flags WHERE key=:k"), {"k": key}).fetchone()
     if row is None:
         return False
-    return bool(json_loads(row._mapping["value_json"], False))
+    value = json_loads(row._mapping["value_json"], None)
+    if type(value) is not bool:
+        raise ValueError("Invalid runtime flag")
+    return value
 
 
 def set_flag(db: DatabaseBackend, key: str, value: bool, *, actor: str = "anonymous",
@@ -52,35 +59,26 @@ def set_flag(db: DatabaseBackend, key: str, value: bool, *, actor: str = "anonym
 
 def queue_info(db: DatabaseBackend, settings: Any, worker_pool: Any = None) -> dict:
     with db.read() as conn:
-        active_runs = conn.execute(
-            text("SELECT COUNT(*) AS c FROM runs WHERE status IN ('pending','running','waiting','cancelling')"
-                 " AND (run_kind IS NULL OR run_kind = 'production')")
-        ).fetchone()._mapping["c"]
-        active_test_runs = conn.execute(
-            text("SELECT COUNT(*) AS c FROM runs WHERE status IN ('pending','running','waiting','cancelling')"
-                 " AND run_kind = 'test'")
-        ).fetchone()._mapping["c"]
-        pending_jobs = conn.execute(
-            text("SELECT COUNT(*) AS c FROM execution_jobs WHERE status='pending'")
-        ).fetchone()._mapping["c"]
-        running_jobs = conn.execute(
-            text("SELECT COUNT(*) AS c FROM execution_jobs WHERE status='running'")
-        ).fetchone()._mapping["c"]
-        due_retries = conn.execute(
-            text("SELECT COUNT(*) AS c FROM execution_jobs WHERE status='pending' AND attempts > 0")
-        ).fetchone()._mapping["c"]
-        oldest = conn.execute(
-            text("SELECT MIN(created_at) AS m FROM execution_jobs WHERE status='pending'")
-        ).fetchone()._mapping["m"]
+        active = dict(conn.execute(text(
+            "SELECT coalesce(run_kind,'production'),count(*) FROM runs"
+            " WHERE status IN ('pending','running','waiting','cancelling') GROUP BY run_kind")).all())
+        jobs = conn.execute(text(
+            "SELECT count(*) FILTER (WHERE status='pending'),count(*) FILTER (WHERE status='running'),"
+            " count(*) FILTER (WHERE status='pending' AND attempts>0),"
+            " min(created_at) FILTER (WHERE status='pending') FROM execution_jobs"
+            " WHERE status IN ('pending','running')")).one()
+        pending_jobs, running_jobs, due_retries, oldest = jobs
+        paused = get_flag_tx(conn, QUEUE_PAUSED)
+        scheduler_paused = get_flag_tx(conn, SCHEDULER_PAUSED)
     workers = []
     if worker_pool is not None and hasattr(worker_pool, "worker_snapshot"):
         workers = worker_pool.worker_snapshot()
     return {
-        "queue_paused": get_flag(db, QUEUE_PAUSED),
-        "scheduler_paused": get_flag(db, SCHEDULER_PAUSED),
-        "active_runs": int(active_runs),
+        "queue_paused": paused,
+        "scheduler_paused": scheduler_paused,
+        "active_runs": active.get("production", 0),
         "active_runs_limit": int(settings.max_concurrent_runs),
-        "active_test_runs": int(active_test_runs),
+        "active_test_runs": active.get("test", 0) + getattr(db, "node_tests", 0),
         "active_test_runs_limit": int(settings.max_concurrent_test_runs),
         "pending_jobs": int(pending_jobs),
         "running_jobs": int(running_jobs),

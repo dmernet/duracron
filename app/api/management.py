@@ -15,6 +15,7 @@ from app.api.common import (
     read_json_object,
     require_admin,
 )
+from app.api.common import optional_bool
 from app.api.middleware import get_actor, get_request_id
 from app.core.errors import (
     INVALID_REQUEST,
@@ -134,8 +135,10 @@ async def deprecate_task(task_id: str, version: str, request: Request) -> Any:
 
 
 @router.get("/tasks/{task_id}/versions/{version}/export", tags=["tasks"])
-async def export_task(task_id: str, version: str, request: Request) -> Any:
+async def export_task(task_id: str, version: str, request: Request, include_functions: bool = False) -> Any:
     engine = _engine(request)
+    if include_functions:
+        return ok(await _call(engine.task_service.export_with_functions, task_id, version))
     return ok(await _call(engine.task_service.export_definition, task_id, version))
 
 
@@ -158,7 +161,7 @@ async def run_task(task_id: str, version: str, request: Request) -> Any:
             input_data = {}
         if not isinstance(input_data, dict):
             raise EngineError(INVALID_REQUEST, "input must be an object", details=[{"field": "input"}])
-        allow = bool(body.get("allow_side_effects", False))
+        allow = optional_bool(body, "allow_side_effects")
         from app.run_ops import create_test_run
         result = await _call(create_test_run, engine, task_id, version, input_data, allow,
                              actor=get_actor(request), request_id=get_request_id(request))
@@ -185,7 +188,7 @@ async def run_task(task_id: str, version: str, request: Request) -> Any:
         trigger_source="api",
         idempotency_scope="api" if idem_key else None,
         idempotency_key=idem_key,
-        triggered_by=get_actor(request),
+        triggered_by=get_actor(request), audit=(get_actor(request), get_request_id(request), "TASK_RUN"),
     )
     duplicate = bool(result.get("duplicate"))
     data: dict[str, Any] = {"run": result.get("run"), "duplicate": duplicate}
@@ -209,6 +212,11 @@ async def list_runs(request: Request) -> Any:
         val = request.query_params.get(key)
         if val:
             filters[key] = val
+    if request.url.path.startswith("/api/v1/"):
+        if request.query_params.get("run_kind", "production") not in ("production", "test", "all"):
+            raise EngineError(INVALID_REQUEST, "Invalid run_kind")
+    else:
+        filters.setdefault("run_kind", "all")
     data = await _call(engine.run_service.list_runs, page=page, page_size=page_size, filters=filters)
     return ok(data)
 
@@ -229,15 +237,16 @@ async def list_run_nodes(run_id: str, request: Request) -> Any:
 @router.post("/runs/{run_id}/cancel", tags=["runs"])
 async def cancel_run(run_id: str, request: Request) -> Any:
     engine = _engine(request)
-    return ok(await _call(engine.run_service.cancel_run, run_id))
+    return ok(await _call(engine.run_service.cancel_run, run_id, audit=(get_actor(request), get_request_id(request))))
 
 
 @router.post("/runs/{run_id}/resume", tags=["runs"])
 async def resume_run(run_id: str, request: Request) -> Any:
     engine = _engine(request)
     body = await read_json_object(request, allow_empty=True, error_code=INVALID_REQUEST)
-    confirm = bool(body.get("confirm_side_effect") or body.get("allow_side_effect_retry"))
-    return ok(await _call(engine.run_service.resume_run, run_id, confirm_side_effect=confirm))
+    confirm = optional_bool(body, "confirm_side_effect", "allow_side_effect_retry")
+    return ok(await _call(engine.run_service.resume_run, run_id, confirm_side_effect=confirm,
+                          audit=(get_actor(request), get_request_id(request))))
 
 
 # ======================================================================
@@ -301,7 +310,8 @@ async def get_method_version(method_id: str, version: str, request: Request) -> 
 async def upload_plugin(request: Request, file: UploadFile = File(...)) -> Any:
     engine = _engine(request)
     content = await file.read()
-    data = await _call(engine.plugin_manager.upload_plugin, content, file.filename or "")
+    data = await _call(engine.plugin_manager.upload_plugin, content, file.filename or "",
+                       actor=get_actor(request), request_id=get_request_id(request))
     return ok(data, 201)
 
 
@@ -333,25 +343,29 @@ async def get_plugin_version(plugin_id: str, version: str, request: Request) -> 
 @router.post("/plugins/{plugin_id}/versions/{version}/enable", tags=["plugins"])
 async def enable_plugin(plugin_id: str, version: str, request: Request) -> Any:
     engine = _engine(request)
-    return ok(await _call(engine.plugin_manager.enable_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.enable_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.post("/plugins/{plugin_id}/versions/{version}/disable", tags=["plugins"])
 async def disable_plugin(plugin_id: str, version: str, request: Request) -> Any:
     engine = _engine(request)
-    return ok(await _call(engine.plugin_manager.disable_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.disable_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.post("/plugins/{plugin_id}/versions/{version}/uninstall", tags=["plugins"])
 async def uninstall_plugin(plugin_id: str, version: str, request: Request) -> Any:
     engine = _engine(request)
-    return ok(await _call(engine.plugin_manager.uninstall_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.uninstall_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.delete("/plugins/{plugin_id}/versions/{version}", tags=["plugins"])
 async def delete_plugin_version(plugin_id: str, version: str, request: Request) -> Any:
     engine = _engine(request)
-    return ok(await _call(engine.plugin_manager.delete_plugin_version, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.delete_plugin_version, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 async def _require_version_param(request: Request) -> str:
@@ -372,28 +386,32 @@ async def _require_version_param(request: Request) -> str:
 async def enable_plugin_shorthand(plugin_id: str, request: Request) -> Any:
     engine = _engine(request)
     version = await _require_version_param(request)
-    return ok(await _call(engine.plugin_manager.enable_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.enable_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.post("/plugins/{plugin_id}/disable", tags=["plugins"])
 async def disable_plugin_shorthand(plugin_id: str, request: Request) -> Any:
     engine = _engine(request)
     version = await _require_version_param(request)
-    return ok(await _call(engine.plugin_manager.disable_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.disable_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.post("/plugins/{plugin_id}/uninstall", tags=["plugins"])
 async def uninstall_plugin_shorthand(plugin_id: str, request: Request) -> Any:
     engine = _engine(request)
     version = await _require_version_param(request)
-    return ok(await _call(engine.plugin_manager.uninstall_plugin, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.uninstall_plugin, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 @router.delete("/plugins/{plugin_id}", tags=["plugins"])
 async def delete_plugin_shorthand(plugin_id: str, request: Request) -> Any:
     engine = _engine(request)
     version = await _require_version_param(request)
-    return ok(await _call(engine.plugin_manager.delete_plugin_version, plugin_id, version))
+    return ok(await _call(engine.plugin_manager.delete_plugin_version, plugin_id, version,
+                          actor=get_actor(request), request_id=get_request_id(request)))
 
 
 # ======================================================================

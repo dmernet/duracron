@@ -8,6 +8,9 @@ any active Run from its checkpoint and job rows.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from app.runtime import get_flag_tx, QUEUE_PAUSED
+
 import time
 from typing import Any, Optional
 
@@ -16,6 +19,7 @@ from sqlalchemy import text
 from app.audit import record_audit
 from app.execution.builtin import checkpoints
 from app.core.config import Settings
+from app.functions.registry import outside_transaction, frozen_value
 from app.core.errors import (
     CONCURRENCY_LIMIT_EXCEEDED,
     FROZEN_PROVIDER_UNAVAILABLE,
@@ -89,7 +93,7 @@ def run_row_to_dict(row: Any) -> Optional[dict]:
         "response_source": m.get("response_source"),
         "response_status_code": m.get("response_status_code"),
         "response_headers": json_loads(m.get("response_headers_json"), None),
-        "response_body": json_loads(m.get("response_body_json"), None),
+        "response_body": json_loads(m.get("response_body_json"), None), "response_body_mode": m.get("response_body_mode") or "json", "response_meta": json_loads(m.get("response_meta_json"), None),
         "response_committed_at": m.get("response_committed_at"),
         "idempotency_scope": m.get("idempotency_scope"),
         "idempotency_key": m.get("idempotency_key"),
@@ -112,16 +116,23 @@ def _map_failure_status(status: str) -> str:
     return "failed"
 
 
+class _MissingDraft(Exception):
+    """Carry the observed lease across rollback, without keeping the connection."""
+
+
 class BuiltinExecutionBackend(ExecutionBackend):
     def __init__(self, db: DatabaseBackend, settings: Settings, registry: Any) -> None:
         self.db = db
         self.settings = settings
         self.registry = registry
+        from app.streams import StreamService
+        self.streams = StreamService(db, self._expire_stream_tx)
         self.flow = FlowEngine(
             max_loop_iterations=settings.max_loop_iterations,
             max_subflow_depth=settings.max_subflow_depth,
             default_max_nodes_executed=settings.default_max_nodes_executed,
         )
+        self._recovery_cursor = ""
         self.started = False
         self.notifier: Optional[Any] = None
 
@@ -232,6 +243,8 @@ class BuiltinExecutionBackend(ExecutionBackend):
     # run context
     # ==================================================================
     def build_run_ctx(self, conn: Any, run_id: str, parent_run_id: Optional[str], input: Any, subflow_depth: int) -> dict:
+        current = _mapping(self._get_run_row(conn,run_id))
+        scheduled = current.get("scheduled_for")
         ancestors: list[str] = []
         cur = parent_run_id
         guard = 0
@@ -249,7 +262,12 @@ class BuiltinExecutionBackend(ExecutionBackend):
             "parent_run_id": parent_run_id,
             "input": input if isinstance(input, dict) else {},
             "subflow_depth": int(subflow_depth or 0),
+            "bindings":{f["function_id"]:f for f in json_loads(current.get("dependency_snapshot_json"),{}).get("functions",[])},
+            "scheduled": scheduled,
+            "run_start":current.get("started_at") or current["created_at"],
             "ancestor_task_ids": ancestors,
+            "cancelled": lambda: bool(int(current.get("cancel_requested") or 0))
+            or current.get("status") in ("cancelling", "cancelled"),
         }
 
     def _insert_run_row(
@@ -317,18 +335,20 @@ class BuiltinExecutionBackend(ExecutionBackend):
         headers: Optional[dict],
         body: Any,
         now: float,
+        mode: str = "json",
+        meta: Optional[dict] = None,
     ) -> bool:
         res = conn.execute(
             text(
                 "UPDATE runs SET response_committed = 1, response_source = :src, response_status_code = :sc,"
-                " response_headers_json = :h, response_body_json = :b, response_committed_at = :now,"
+                " response_headers_json = :h, response_body_mode=:mode, response_meta_json=:meta, response_body_json = :b, response_committed_at = :now,"
                 " updated_at = :now, version = version + 1 WHERE run_id = :rid AND response_committed = 0"
             ),
             {
                 "src": source,
                 "sc": int(status_code),
                 "h": json_dumps(headers if headers is not None else JSON_HEADERS),
-                "b": json_dumps(body),
+                "b": json_dumps(body), "mode": mode, "meta": json_dumps(meta),
                 "now": now,
                 "rid": run_id,
             },
@@ -338,12 +358,12 @@ class BuiltinExecutionBackend(ExecutionBackend):
         conn.execute(
             text(
                 "UPDATE idempotency_keys SET response_status_code = :sc, response_headers_json = :h,"
-                " response_body_json = :b WHERE run_id = :rid"
+                " response_body_mode=:mode, response_meta_json=:meta, response_body_json = :b WHERE run_id = :rid"
             ),
             {
                 "sc": int(status_code),
                 "h": json_dumps(headers if headers is not None else JSON_HEADERS),
-                "b": json_dumps(body),
+                "b": json_dumps(body), "mode": mode, "meta": json_dumps(meta),
                 "rid": run_id,
             },
         )
@@ -355,6 +375,12 @@ class BuiltinExecutionBackend(ExecutionBackend):
 
     def _default_response_for_terminal_tx(self, conn: Any, rm: dict, status: str, now: float) -> None:
         if rm["trigger_source"] != "webhook" or int(rm.get("response_committed") or 0):
+            return
+        config = conn.execute(text("SELECT config_json FROM routes WHERE route_id=:id"),
+                              {"id": rm["trigger_ref"]}).scalar()
+        kind = "success" if status == "success" else "error"
+        entry = (json_loads(config, {}) or {}).get("default_responses", {}).get(kind)
+        if entry and self._route_default(conn, rm["run_id"], "default_" + kind, entry, now):
             return
         if status == "success":
             self._commit_response_tx(
@@ -469,6 +495,10 @@ class BuiltinExecutionBackend(ExecutionBackend):
         terminal = state["terminal"]
         error = terminal.get("error") or {}
         status = "timeout" if error.get("code") == RUN_TIMEOUT else "cancelled"
+        if error.get("code") == "STREAM_INTERRUPTED":
+            status = "interrupted"
+        elif error.get("code") in ("STREAM_IDLE_TIMEOUT", "STREAM_DEADLINE", "STREAM_BACKPRESSURE_TIMEOUT"):
+            status = "timeout"
         params = {"rid": run_id, "now": now, "status": status,
                   "err": json_dumps(error or {"code": RUN_CANCELLED, "message": "Run ended"})}
         conn.execute(text(
@@ -495,6 +525,31 @@ class BuiltinExecutionBackend(ExecutionBackend):
             if token.get("status", "").startswith("waiting"):
                 token.update(status=status, waiting_execution_id=None, waiting_scope_id=None)
         self._save_checkpoint_tx(conn, run_id, state, now)
+
+    def _expire_stream_tx(self, conn, rid, reason, now):
+        original = self._get_run_row(conn, rid)
+        run = _mapping(original) if original else {}
+        if run.get("status") == "cancelling" or run.get("cancel_requested"):
+            state = self._load_state_tx(conn, rid) or new_execution_state(rid)
+            self._finalize_cancelled_tx(conn, run, state, now)
+            return
+        interrupted = reason == "STREAM_INTERRUPTED"
+        self.streams.finish(conn, rid, "INTERRUPTED" if interrupted else "TIMED_OUT", now, reason)
+        if run.get("status") not in ("pending", "running", "waiting", "cancelling"):
+            return
+        state = self._load_state_tx(conn, rid) or new_execution_state(rid)
+        error = {"code": reason, "message": reason}
+        if not interrupted:
+            state["terminal"] = {"status": "failed", "error": error}
+            self.finalize_run_tx(conn, run, state, now)
+            return
+        conn.execute(text(
+            "UPDATE runs SET status='interrupted', error_json=:error, updated_at=:now,"
+            " version=version+1 WHERE run_id=:rid"),
+            {"error": json_dumps(error), "now": now, "rid": rid})
+        state["terminal"] = {"status": "interrupted", "error": error}
+        self._seal_run_tx(conn, rid, state, now)
+        self._event_tx(conn, rid, "RUN_INTERRUPTED", None, {"error": error}, now)
 
     def finalize_run_tx(self, conn: Any, rm: dict, state: dict, now: float) -> None:
         run_id = rm["run_id"]
@@ -526,6 +581,8 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 "rid": run_id,
             },
         )
+        self.streams.finish(conn,run_id,"COMPLETED" if status=="success" else "FAILED",now,
+                            None if status=="success" else "STREAM_PRODUCER_FAILED")
         self._default_response_for_terminal_tx(conn, rm, status, now)
         self._seal_run_tx(conn, run_id, state, now)
         if status == "success":
@@ -554,7 +611,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         sid = self._find_waiting_subflow_scope(pstate, child_row["run_id"])
         if sid is None:
             return
-        pdefn = self._load_definition_tx(conn, pm["task_id"], pm["task_version"])
+        pdefn = self._run_definition_tx(conn, pm)
         prun_ctx = self.build_run_ctx(
             conn, parent_id, pm.get("parent_run_id"),
             json_loads(pm.get("input_json"), {}) or {}, int(pm.get("subflow_depth") or 0),
@@ -615,6 +672,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         )
         fresh = self._get_run_row(conn, run_id)
         fm = _mapping(fresh) if fresh is not None else rm
+        self.streams.finish(conn,run_id,"CANCELLED",now,"STREAM_CANCELLED")
         self._default_response_for_terminal_tx(conn, fm, "failed", now)
         self._seal_run_tx(conn, run_id, state, now)
         self._event_tx(conn, run_id, "RUN_CANCELLED", None, {"status": "cancelled"}, now)
@@ -756,6 +814,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             ),
             {"err": json_dumps(err), "now": now, "rid": run_id},
         )
+        self.streams.finish(conn,run_id,"TIMED_OUT",now,"STREAM_DEADLINE")
         self._default_response_for_terminal_tx(conn, rm, "failed", now)
         self._seal_run_tx(conn, run_id, state, now)
         self._event_tx(conn, run_id, "RUN_TIMEOUT", None, {"error": err}, now)
@@ -770,9 +829,86 @@ class BuiltinExecutionBackend(ExecutionBackend):
     # ==================================================================
     # ExecutionBackend: submit
     # ==================================================================
+    @staticmethod
+    def _verify_pins_tx(conn, snapshot):
+        for pin in snapshot.get("methods", []):
+            if pin.get("provider_type") == "plugin" and not conn.scalar(text(
+                "SELECT 1 FROM method_registry WHERE method_id=:method_id AND version=:method_version"
+                " AND provider_id=:provider_id AND provider_version=:provider_version AND status='available'"), pin):
+                raise EngineError("METHOD_DISABLED", "Pinned method is unavailable")
+        for pin in snapshot.get("functions", []):
+            if pin.get("provider_type") == "plugin" and not conn.scalar(text(
+                "SELECT 1 FROM plugin_versions WHERE plugin_id=:provider_id AND version=:provider_version"
+                " AND status='enabled'"), pin):
+                raise EngineError("FUNCTION_DISABLED", "Pinned function is unavailable", http_status=409)
+
+    def _check_global_limit_tx(self, conn):
+        cnt = conn.execute(
+            text("SELECT COUNT(*) AS c FROM runs WHERE COALESCE(run_kind,'production')='production' AND status IN ('pending', 'running', 'waiting', 'cancelling')")
+        ).fetchone()._mapping["c"]
+        if int(cnt) >= self.settings.max_concurrent_runs:
+            raise EngineError(
+                CONCURRENCY_LIMIT_EXCEEDED,
+                f"Maximum concurrent runs ({self.settings.max_concurrent_runs}) reached",
+                details=[{"max_concurrent_runs": self.settings.max_concurrent_runs, "active_runs": int(cnt)}],
+            )
+
+    def _check_test_capacity_tx(self, conn):
+        if get_flag_tx(conn, QUEUE_PAUSED):
+            raise EngineError("QUEUE_PAUSED", "Queue is paused")
+        active = conn.scalar(text(
+            "SELECT COUNT(*) FROM runs WHERE run_kind='test'"
+            " AND status IN ('pending','running','waiting','cancelling')"))
+        active += getattr(self.db, "node_tests", 0)
+        limit = self.settings.max_concurrent_test_runs
+        if active >= limit:
+            raise EngineError(CONCURRENCY_LIMIT_EXCEEDED, "Test run concurrency limit reached",
+                              details={"limit_kind": "test", "limit": limit, "active_test_runs": active})
+
+    @contextmanager
+    def node_test_slot(self):
+        # The same database mutex serializes admission and this in-memory counter.
+        reserved = False
+        try:
+            with self.db.transaction() as conn:
+                self._check_test_capacity_tx(conn)
+                self.db.node_tests = getattr(self.db, "node_tests", 0) + 1
+                reserved = True
+            yield
+        finally:
+            if reserved:
+                with self.db.transaction():
+                    self.db.node_tests -= 1
+
+    def _run_definition_tx(self, conn, run):
+        if run.get("run_kind") != "test":
+            return self._load_definition_tx(conn, run["task_id"], run["task_version"])
+        pin = conn.execute(text("SELECT * FROM run_definitions WHERE run_id=:run_id"), run).first()
+        if pin is None:
+            # Legacy tests can only adopt the exact definition originally admitted.
+            pin = conn.execute(text(
+                "SELECT * FROM task_versions WHERE task_id=:task_id AND version=:task_version"
+                " AND definition_hash=:definition_hash"), run).first()
+            if pin is None:
+                raise EngineError(TASK_VERSION_NOT_FOUND, "Original draft definition unavailable")
+            self._pin_definition_tx(conn, run["run_id"], pin)
+        return parse_definition(json_loads(pin.definition_json, {}))
+
+    @staticmethod
+    def _pin_definition_tx(conn, run_id, draft):
+        conn.execute(text(
+            "INSERT INTO run_definitions(run_id, definition_json, definition_hash, revision)"
+            " VALUES (:rid, :definition_json, :definition_hash, :revision)"),
+            {**draft._mapping, "rid": run_id})
+
+    @outside_transaction
     def submit_run(self, submission: RunSubmission) -> dict:
-        now = time.time()
+        now = frozen_value("submission_time", time.time)
         with self.db.transaction() as conn:
+            if submission.occurrence:
+                skipped = submission.occurrence.advance(conn)
+                if skipped:
+                    return {"run": None, "duplicate": False, "skipped_reason": skipped}
             if submission.idempotency_scope and submission.idempotency_key:
                 idem = conn.execute(
                     text("SELECT * FROM idempotency_keys WHERE scope = :s AND key = :k"),
@@ -797,24 +933,26 @@ class BuiltinExecutionBackend(ExecutionBackend):
                             "run_id": im.get("run_id"),
                             "response_status_code": im.get("response_status_code"),
                             "response_headers": json_loads(im.get("response_headers_json"), None),
-                            "response_body": json_loads(im.get("response_body_json"), None),
+                            "response_body": json_loads(im.get("response_body_json"), None), "response_body_mode": im.get("response_body_mode") or "json", "response_meta": json_loads(im.get("response_meta_json"), None),
                         },
                     }
-            if submission.enforce_concurrency_limit and self.settings.max_concurrent_runs > 0:
-                cnt = conn.execute(
-                    text("SELECT COUNT(*) AS c FROM runs WHERE status IN ('pending', 'running', 'waiting', 'cancelling')")
-                ).fetchone()._mapping["c"]
-                if int(cnt) >= self.settings.max_concurrent_runs:
-                    raise EngineError(
-                        CONCURRENCY_LIMIT_EXCEEDED,
-                        f"Maximum concurrent runs ({self.settings.max_concurrent_runs}) reached",
-                        details=[{"max_concurrent_runs": self.settings.max_concurrent_runs, "active_runs": int(cnt)}],
-                    )
-            if (submission.task_max_concurrent_runs
+            draft = None
+            if submission.run_kind == "test":
+                draft = conn.execute(text(
+                    "SELECT * FROM task_versions WHERE task_id=:tid AND version=:ver AND status='draft'"
+                    " AND definition_hash=:hash AND revision=:revision"),
+                    {"tid": submission.task_id, "ver": submission.task_version,
+                     "hash": submission.definition_hash, "revision": submission.draft_revision}).first()
+                if draft is None:
+                    raise EngineError("REVISION_CONFLICT", "Draft changed during validation")
+                self._check_test_capacity_tx(conn)
+            elif submission.enforce_concurrency_limit and self.settings.max_concurrent_runs > 0:
+                self._check_global_limit_tx(conn)
+            if (submission.run_kind == "production" and submission.task_max_concurrent_runs
                     and submission.trigger_source != "subflow"):
                 from app.core.errors import TASK_CONCURRENCY_LIMIT_EXCEEDED
                 tcnt = conn.execute(
-                    text("SELECT COUNT(*) AS c FROM runs WHERE task_id=:tid"
+                    text("SELECT COUNT(*) AS c FROM runs WHERE task_id=:tid AND COALESCE(run_kind,'production')='production'"
                          " AND status IN ('pending', 'running', 'waiting', 'cancelling')"
                          " AND (trigger_source IS NULL OR trigger_source != 'subflow')"),
                     {"tid": submission.task_id},
@@ -827,7 +965,13 @@ class BuiltinExecutionBackend(ExecutionBackend):
                                  "limit": submission.task_max_concurrent_runs,
                                  "active_runs": int(tcnt), "limit_source": "task"},
                     )
-            run_id = submission.run_id or new_id("run_")
+            self._verify_pins_tx(conn, submission.dependency_snapshot)
+            if (submission.definition.settings.get("expression_clock") == "scheduled"
+                    and not submission.occurrence):
+                raise EngineError(TASK_VALIDATION_ERROR, "A scheduled occurrence is required")
+            if not submission.run_id:
+                submission.run_id=new_id("run_")
+            run_id = submission.run_id
             if self._get_run_row(conn, run_id) is not None:
                 run_id = new_id("run_")
             defn = submission.definition
@@ -852,6 +996,14 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 triggered_by=submission.triggered_by,
                 rerun_of=submission.rerun_of,
             )
+            if submission.occurrence:
+                conn.execute(text("UPDATE runs SET scheduled_for=:fire WHERE run_id=:rid"),
+                             {"rid": run_id, "fire": submission.occurrence.fire})
+            if draft is not None:
+                self._pin_definition_tx(conn, run_id, draft)
+            if submission.audit:
+                actor, request_id, action = submission.audit
+                record_audit(conn, actor, request_id, action, "run", run_id)
             if submission.idempotency_scope and submission.idempotency_key:
                 conn.execute(
                     text(
@@ -880,6 +1032,10 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 "trigger_ref": submission.trigger_ref,
                 "dependency_snapshot": submission.dependency_snapshot,
             })
+            if draft is not None:
+                hooks.event("TASK_TEST_RUN_STARTED", None, {"run_kind": "test"})
+            elif submission.audit and submission.audit[2] == "SCHEDULE_RUN":
+                hooks.event("SCHEDULE_MANUAL_RUN", None, {"schedule_id": submission.trigger_ref})
             self.flow.start_run(defn, state, hooks, run_ctx)
             row = self.after_advance(conn, run_id, state, defn, hooks, run_ctx, now)
             return {"run": run_row_to_dict(row), "duplicate": False, "idempotency": None}
@@ -920,8 +1076,15 @@ class BuiltinExecutionBackend(ExecutionBackend):
         snapshot = self.registry.build_dependency_snapshot(
             task_id, version, tvm["definition_hash"], defn.method_refs()
         )
-        child_run_id = new_id("run_")
-        now = time.time()
+        parent = self._get_run_row(conn, parent_run_id)
+        child_kind = parent.run_kind if parent else "production"
+        if child_kind == "test":
+            self._check_test_capacity_tx(conn)
+        elif self.settings.max_concurrent_runs > 0:
+            self._check_global_limit_tx(conn)
+        ordinal = conn.scalar(text("SELECT count(*) FROM runs WHERE parent_run_id=:p"), {"p": parent_run_id})
+        child_run_id = frozen_value(("child", parent_run_id, ordinal), lambda: new_id("run_"))
+        now = frozen_value(("child_time", child_run_id), time.time)
         depth = int(info.get("depth") or 0)
         self._insert_run_row(
             conn,
@@ -929,7 +1092,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             task_id=task_id,
             task_version=version,
             definition_hash=tvm["definition_hash"],
-            trigger_source="subflow",
+            trigger_source="subflow", run_kind=child_kind,
             trigger_ref=parent_run_id,
             input=inp,
             parent_run_id=parent_run_id,
@@ -956,8 +1119,34 @@ class BuiltinExecutionBackend(ExecutionBackend):
     # ExecutionBackend: job claim / lease
     # ==================================================================
     def claim_job(self, worker_id: str, lease_seconds: float) -> Optional[ClaimedJob]:
+        try:
+            return self._claim_job(worker_id, lease_seconds)
+        except _MissingDraft as exc:
+            job = exc.args[0]
+            with self.db.transaction() as conn:
+                pending = conn.scalar(text(
+                    "SELECT 1 FROM execution_jobs WHERE job_id=:job_id AND run_id=:run_id"
+                    " AND status='pending' AND lease_version=:prior AND execution_id=:execution_id"),
+                    {**job, "prior": job["lease_version"] - 1})
+                row = self._get_run_row(conn, job["run_id"])
+                if not pending or not row or row.status not in ("pending", "running", "waiting"):
+                    return None
+                run = _mapping(row)
+                try:
+                    self._run_definition_tx(conn, run)
+                except EngineError as missing:
+                    if missing.code != TASK_VERSION_NOT_FOUND:
+                        raise
+                    state = self._load_state_tx(conn, job["run_id"]) or new_execution_state(job["run_id"])
+                    state["terminal"] = {"status": "failed", "error": missing.to_dict()}
+                    self.finalize_run_tx(conn, run, state, time.time())
+            return None
+
+    def _claim_job(self, worker_id, lease_seconds):
         with self.db.transaction() as conn:
             now = time.time()
+            if get_flag_tx(conn, QUEUE_PAUSED):
+                return None
             j = self.db.leases.claim_tx(conn, worker_id, now, lease_seconds)
             if j is None:
                 return None
@@ -986,7 +1175,12 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 "job_id": j["job_id"], "execution_id": j["execution_id"], "worker_id": worker_id,
                 "lease_version": new_lease, "attempt": new_attempts,
             }, now)
-            defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+            try:
+                defn = self._run_definition_tx(conn, rm)
+            except EngineError as exc:
+                if rm.get("run_kind") == "test" and exc.code == TASK_VERSION_NOT_FOUND:
+                    raise _MissingDraft(j) from exc
+                raise
             exec_row = conn.execute(
                 text("SELECT * FROM node_executions WHERE execution_id = :eid"), {"eid": j["execution_id"]}
             ).fetchone()
@@ -995,6 +1189,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             node_input = json_loads(exec_row._mapping["input_json"], {})
             snapshot = json_loads(rm.get("dependency_snapshot_json"), {}) or {}
             return ClaimedJob(
+                worker_id=worker_id,
                 job_id=j["job_id"],
                 run_id=j["run_id"],
                 node_id=j["node_id"],
@@ -1135,6 +1330,13 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 state = self._load_state_tx(conn, job.run_id) or new_execution_state(job.run_id)
                 self._finalize_cancelled_tx(conn, rm, state, now)
             return None, self._outcome_from_run(self._get_run_row(conn, job.run_id), job, node_status="cancelled")
+        if job.secret_refs:
+            params = {"eid": job.execution_id}
+            prior = conn.scalar(text("SELECT secret_refs_json FROM node_executions WHERE execution_id=:eid"), params)
+            refs = set(job.secret_refs)
+            refs.update((ref["name"], ref["revision"]) for ref in json_loads(prior, []))
+            params["refs"] = json_dumps([{"name": n, "revision": rev} for n, rev in sorted(refs)])
+            conn.execute(text("UPDATE node_executions SET secret_refs_json=:refs WHERE execution_id=:eid"), params)
         return rm, None
 
     def commit_leaf_wait(self, job: ClaimedJob, worker_id: str, lease_version: int,
@@ -1176,20 +1378,6 @@ class BuiltinExecutionBackend(ExecutionBackend):
             refreshed = self._get_run_row(conn, job.run_id)
             return self._outcome_from_run(run_row_to_dict(refreshed), job, node_status="waiting")
 
-    def record_secret_refs(self, execution_id: str, refs: list) -> None:
-        if not refs:
-            return
-        dedup = sorted({(r["name"], r["revision"]) for r in refs})
-        arr = [{"name": n, "revision": r} for n, r in dedup]
-        try:
-            with self.db.transaction() as conn:
-                conn.execute(
-                    text("UPDATE node_executions SET secret_refs_json = :j WHERE execution_id = :eid"),
-                    {"j": json_dumps(arr), "eid": execution_id},
-                )
-        except Exception:  # noqa: BLE001
-            logger.warning("failed to record secret refs for execution %s", execution_id)
-
     # ------------------------------------------------------------------
     # durable waits (document 14)
     # ------------------------------------------------------------------
@@ -1201,7 +1389,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         rm = _mapping(self._get_run_row(conn, run_id) or {})
         if not rm:
             return
-        defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+        defn = self._run_definition_tx(conn, rm)
         run_ctx = self.build_run_ctx(conn, run_id, rm.get("parent_run_id"),
                                      json_loads(rm.get("input_json"), {}) or {}, int(rm.get("subflow_depth") or 0))
         hooks = FlowHooks(self, conn, run_id, state)
@@ -1223,7 +1411,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         rm = _mapping(self._get_run_row(conn, run_id) or {})
         if not rm:
             return
-        defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+        defn = self._run_definition_tx(conn, rm)
         run_ctx = self.build_run_ctx(conn, run_id, rm.get("parent_run_id"),
                                      json_loads(rm.get("input_json"), {}) or {}, int(rm.get("subflow_depth") or 0))
         hooks = FlowHooks(self, conn, run_id, state)
@@ -1237,6 +1425,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         self.flow.on_leaf_failure(defn, state, execution_id, node_id, error, "timeout", hooks, run_ctx)
         self.after_advance(conn, run_id, state, defn, hooks, run_ctx, now)
 
+    @outside_transaction
     def process_due_waits(self) -> int:
         now = time.time()
         with self.db.read() as conn:
@@ -1276,6 +1465,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 logger.exception("wait resolution failed for %s", r.execution_id)
         return processed
 
+    @outside_transaction
     def deliver_signal(self, run_id: str, signal_name: str, signal_id: str, payload: dict,
                        payload_hash: str, actor: str = "system", request_id: Optional[str] = None) -> dict:
         with self.db.transaction() as conn:
@@ -1328,21 +1518,10 @@ class BuiltinExecutionBackend(ExecutionBackend):
                     "node_id": tm["node_id"]}
 
     def _waiting_for_tx(self, conn: Any, run_id: str) -> list:
-        rows = conn.execute(
-            text("SELECT node_id, wait_kind, wait_signal_name, wait_deadline_at FROM node_executions"
-                 " WHERE run_id=:rid AND status='waiting' ORDER BY node_id ASC"),
-            {"rid": run_id},
-        ).fetchall()
-        entries = []
-        for r in rows:
-            m = dict(r._mapping)
-            entries.append({
-                "kind": m.get("wait_kind"), "node_id": m.get("node_id"),
-                "signal_name": m.get("wait_signal_name"),
-                "deadline_at": ts_to_iso(m.get("wait_deadline_at")),
-            })
-        return entries
+        from app.runs.waits import waiting_for
+        return waiting_for(conn, [run_id])[run_id]
 
+    @outside_transaction
     def commit_leaf_success(
         self, job: ClaimedJob, worker_id: str, lease_version: int, output: Any, *,
         skipped: bool = False, skipped_error: Optional[dict] = None,
@@ -1360,7 +1539,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             state = self._load_state_tx(conn, job.run_id)
             if state is None:
                 return self._lease_lost(job, "execution state missing")
-            defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+            defn = self._run_definition_tx(conn, rm)
             if job.node_id not in defn.nodes:
                 return self._lease_lost(job, f"node {job.node_id} not found in task definition")
             run_ctx = self.build_run_ctx(
@@ -1375,6 +1554,19 @@ class BuiltinExecutionBackend(ExecutionBackend):
             now = time.time()
 
             if ntype == "response":
+                if rm.get("run_kind") == "test":
+                    out = {"status_code": None, "headers": None, "body": None}
+                    err = {"code": "TEST_RUN_RESPONSE_SKIPPED", "message": "Test response skipped"}
+                    self._update_execution_tx(conn, eid, status="skipped", error=err, output=out,
+                                              attempt=j["attempts"], completed_at=now)
+                    hooks.event("NODE_EXECUTION_SKIPPED", nid, {"execution_id": eid, "reason": err["code"]})
+                    self._complete_job_tx(conn, j["job_id"], "completed", now)
+                    if job.input.get("body_mode") in ("stream", "sse"):
+                        state["skip_live_suffix"] = True
+                    self.flow.on_leaf_success(defn, state, eid, nid, out, hooks, run_ctx,
+                                              skipped=True, skipped_error=err)
+                    refreshed = self.after_advance(conn, job.run_id, state, defn, hooks, run_ctx, now)
+                    return self._outcome_from_run(refreshed, job, node_status="skipped")
                 if int(rm.get("response_committed") or 0):
                     if rm.get("response_source") == "default_timeout":
                         err = {
@@ -1387,6 +1579,8 @@ class BuiltinExecutionBackend(ExecutionBackend):
                         hooks.event("NODE_EXECUTION_SKIPPED", nid,
                                     {"execution_id": eid, "reason": HTTP_RESPONSE_ALREADY_SENT})
                         self._complete_job_tx(conn, j["job_id"], "completed", now)
+                        if job.input.get("body_mode") in ("stream","sse"):
+                            state["skip_live_suffix"]=True
                         self.flow.on_leaf_success(defn, state, eid, nid, None, hooks, run_ctx,
                                                   skipped=True, skipped_error=err)
                         refreshed = self.after_advance(conn, job.run_id, state, defn, hooks, run_ctx, now)
@@ -1411,12 +1605,20 @@ class BuiltinExecutionBackend(ExecutionBackend):
                         conn, defn, state, hooks, run_ctx, j, eid, nid, err, "failed", now, job,
                     )
                 inp = job.input if isinstance(job.input, dict) else {}
-                sc = int(inp.get("status_code", 200))
-                headers = inp.get("headers") if isinstance(inp.get("headers"), dict) else dict(JSON_HEADERS)
-                body = inp.get("body", {})
-                out = {"status_code": sc, "headers": headers, "body": body}
-                self._commit_response_tx(conn, job.run_id, source="response_node", status_code=sc,
-                                         headers=headers, body=body, now=now)
+                from app.http_modes import prepare
+                try:
+                    out = prepare(inp, self.settings, conn, job.run_id)
+                    if out.get("body_mode") in ("stream","sse"):
+                        self.streams.open(conn, rm, out, now)
+                except EngineError as exc:
+                    if exc.code == "STREAM_CAPACITY":
+                        self._commit_response_tx(conn, job.run_id, source="default_error", status_code=503,
+                            headers={"Retry-After":"5"}, body={"code":exc.code}, now=now)
+                    return self._fail_leaf_without_retry(
+                        conn, defn, state, hooks, run_ctx, j, eid, nid, exc.to_dict(), "failed", now, job)
+                self._commit_response_tx(conn, job.run_id, source="response_node", status_code=out["status_code"],
+                                         headers=out["headers"], body=out["body"], now=now,
+                                         mode=out.get("body_mode", "json"), meta=out.get("meta"))
                 self._update_execution_tx(conn, eid, status="success", output=out, clear_error=True,
                                           attempt=j["attempts"], completed_at=now)
                 hooks.event("NODE_EXECUTION_SUCCEEDED", nid, {"execution_id": eid, "node_type": "response"})
@@ -1467,6 +1669,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             return False
         return True
 
+    @outside_transaction
     def commit_leaf_failure(
         self, job: ClaimedJob, worker_id: str, lease_version: int, failure: FailureInfo,
     ) -> CommitOutcome:
@@ -1482,7 +1685,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             state = self._load_state_tx(conn, job.run_id)
             if state is None:
                 return self._lease_lost(job, "execution state missing")
-            defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+            defn = self._run_definition_tx(conn, rm)
             if job.node_id not in defn.nodes:
                 return self._lease_lost(job, f"node {job.node_id} not found in task definition")
             run_ctx = self.build_run_ctx(
@@ -1497,7 +1700,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             max_attempts = int(j["max_attempts"] or 1)
 
             # 1) schedule retry when policy + idempotency allow it
-            if self._retry_allowed(failure, attempts, max_attempts):
+            if rm.get("response_body_mode") not in ("stream","sse") and self._retry_allowed(failure, attempts, max_attempts):
                 delay = max(0.0, float(failure.delay_seconds or 0.0))
                 self._update_execution_tx(
                     conn, eid, status="pending", error=failure.error, output=None,
@@ -1548,6 +1751,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         self, conn: Any, j: dict, rm: dict, state: dict, eid: str, nid: str, error_obj: dict, now: float,
     ) -> CommitOutcome:
         run_id = j["run_id"]
+        self.streams.finish(conn,run_id,"INTERRUPTED",now,"STREAM_INTERRUPTED")
         self._update_execution_tx(conn, eid, status="interrupted", error=error_obj, output=None,
                                   attempt=j["attempts"], completed_at=now)
         self._complete_job_tx(conn, j["job_id"], "failed", now, requeued_reason="interrupted")
@@ -1640,10 +1844,14 @@ class BuiltinExecutionBackend(ExecutionBackend):
         try:
             for dep in snapshot.get("methods", []):
                 self.registry.resolve_for_frozen_run(dep)
+            for pin in snapshot.get("functions", []):
+                if pin.get("provider_type") == "plugin":
+                    self.registry.ensure_frozen_function(pin)
         except EngineError as exc:
             return exc
         return None
 
+    @outside_transaction
     def recover_run(self, run_id: str) -> dict:
         provider_error = self._provider_error(run_id)
         with self.db.transaction() as conn:
@@ -1697,7 +1905,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
                                {"error": err_obj, "phase": "recovery"}, now)
                 return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
             try:
-                defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+                defn = self._run_definition_tx(conn, rm)
             except EngineError as exc:
                 err_obj = {
                     "code": RECOVERY_FAILED,
@@ -1720,6 +1928,23 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 conn, run_id, rm.get("parent_run_id"),
                 json_loads(rm.get("input_json"), {}) or {}, int(rm.get("subflow_depth") or 0),
             )
+            orphan = conn.execute(text(
+                "SELECT n.execution_id,n.node_id,n.status FROM node_executions n WHERE n.run_id=:rid"
+                " AND n.node_type IN ('method','response') AND n.status IN ('pending','running')"
+                " AND NOT EXISTS(SELECT 1 FROM execution_jobs j WHERE j.execution_id=n.execution_id) LIMIT 1"),
+                {"rid": run_id}).first()
+            if orphan and not cancel_req:
+                # Missing history cannot prove a previous external attempt was harmless.
+                error = {"code": SIDE_EFFECT_UNCONFIRMED if orphan.status == "running" else RECOVERY_FAILED,
+                         "message": "Execution job is missing", "details": [{"execution_id": orphan.execution_id}]}
+                conn.execute(text("UPDATE runs SET status='interrupted',error_json=:error,updated_at=:now,"
+                                  " version=version+1 WHERE run_id=:rid"),
+                             {"error": json_dumps(error), "now": now, "rid": run_id})
+                self._update_execution_tx(conn, orphan.execution_id, status="interrupted", error=error, completed_at=now)
+                state["executions"][orphan.execution_id]["status"] = "interrupted"
+                self._save_checkpoint_tx(conn, run_id, state, now)
+                self._event_tx(conn, run_id, "RUN_INTERRUPTED", None, {"error": error}, now)
+                return run_row_to_dict(self._get_run_row(conn, run_id))
             changed = False
 
             jobs = conn.execute(
@@ -1733,6 +1958,10 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 j = self.db.leases.guard_expired_tx(conn, j["job_id"], j["lease_version"], now)
                 if j is None:
                     continue
+                if rm.get("response_body_mode") in ("sse","stream"):
+                    self._interrupt_execution_tx(conn,j,rm,state,j["execution_id"],j["node_id"],
+                        {"code":"STREAM_INTERRUPTED","message":"Stream lease lost"},now)
+                    return run_row_to_dict(self._get_run_row(conn,run_id))
                 new_lv = int(j["lease_version"]) + 1
                 if cancel_req:
                     conn.execute(
@@ -1835,6 +2064,50 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 return run_row_to_dict(refreshed)  # type: ignore[return-value]
             return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
 
+    def _recovery_marker(self, run_id: str):
+        with self.db.read() as conn:
+            return conn.execute(text(
+                "SELECT coalesce((SELECT version FROM runs WHERE run_id=:rid),0),"
+                " (SELECT count(*) FROM execution_events WHERE run_id=:rid)"),
+                {"rid": run_id}).one()
+
+    def recover_due(self):
+        """Inspect a bounded rotating page in addition to all expired leases."""
+        self.process_due_waits()
+        with self.db.read() as conn:
+            due = set(conn.scalars(text(
+                "SELECT DISTINCT j.run_id FROM execution_jobs j JOIN runs r ON r.run_id=j.run_id"
+                " WHERE j.status='running' AND (j.locked_until IS NULL OR j.locked_until<=:now)"
+                " AND r.status IN ('running','pending','waiting','cancelling')"), {"now": time.time()}))
+            page = conn.execute(text(
+                "SELECT r.run_id,r.status,r.version,"
+                " EXISTS(SELECT 1 FROM execution_checkpoints c WHERE c.run_id=r.run_id) AS checkpoint,"
+                " EXISTS(SELECT 1 FROM node_executions n WHERE n.run_id=r.run_id"
+                " AND n.node_type IN ('method','response') AND n.status IN ('pending','running')"
+                " AND NOT EXISTS(SELECT 1 FROM execution_jobs j WHERE j.execution_id=n.execution_id)) AS orphan"
+                " FROM runs r WHERE r.run_id>:cursor AND r.status IN ('pending','running','waiting','cancelling')"
+                " ORDER BY r.run_id LIMIT 100"), {"cursor": self._recovery_cursor}).all()
+        self._recovery_cursor = page[-1].run_id if len(page) == 100 else ""
+        for row in page:
+            if row.orphan or not row.checkpoint or row.status == "cancelling":
+                due.add(row.run_id)
+        repaired, skipped = [], 0
+        for rid in due:
+            try:
+                before = self._recovery_marker(rid)
+                result = self.recover_run(rid)
+                after = self._recovery_marker(rid)
+                if result.get("version") != before[0] or after[1] != before[1]:
+                    repaired.append(rid)
+                else:
+                    skipped += 1
+            except Exception:
+                logger.exception("Recovery failed for %s", rid)
+        self.recovery_counts = dict(
+            scanned=len(page), suspected=len(due), repaired=len(repaired), skipped=skipped
+        )
+        return repaired
+
     def recover_all(self) -> list[str]:
         """Scan every non-final Run and apply recovery (startup + periodic)."""
         recovered: list[str] = []
@@ -1881,7 +2154,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 logger.exception("failed to time out run %s", rid)
         return timed_out
 
-    def cancel_run(self, run_id: str) -> dict:
+    def cancel_run(self, run_id: str, *, audit=None) -> dict:
         with self.db.transaction() as conn:
             row = self._get_run_row(conn, run_id)
             if row is None:
@@ -1895,15 +2168,20 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 )
             if rm["status"] != "cancelling":
                 self._cancel_run_tx(conn, rm, time.time())
+                if audit:
+                    record_audit(conn, *audit, "RUN_CANCEL", "run", run_id)
             return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
 
-    def resume_run(self, run_id: str, *, allow_side_effect_retry: bool = False) -> dict:
+    @outside_transaction
+    def resume_run(self, run_id: str, *, allow_side_effect_retry: bool = False, audit=None) -> dict:
         provider_error = self._provider_error(run_id, resuming=True)
         with self.db.transaction() as conn:
             row = self._get_run_row(conn, run_id)
             if row is None:
                 raise EngineError(RUN_NOT_FOUND, f"Run not found: {run_id}", details=[{"run_id": run_id}])
             rm = _mapping(row)
+            if rm.get("response_body_mode") in ("stream","sse"):
+                raise EngineError(RUN_NOT_RESUMABLE,"A committed live producer cannot restart")
             if rm["status"] != "interrupted":
                 raise EngineError(
                     RUN_NOT_RESUMABLE,
@@ -1927,7 +2205,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
             if state is None:
                 raise EngineError(RUN_NOT_RESUMABLE, "Execution state is missing; run cannot be resumed",
                                   details=[{"run_id": run_id}])
-            defn = self._load_definition_tx(conn, rm["task_id"], rm["task_version"])
+            defn = self._run_definition_tx(conn, rm)
             now = time.time()
             execs = conn.execute(
                 text(
@@ -1992,6 +2270,8 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 {"now": now, "rid": run_id},
             )
             self._save_checkpoint_tx(conn, run_id, state, now)
+            if audit:
+                record_audit(conn, *audit, "RUN_RESUME", "run", run_id)
             self._event_tx(conn, run_id, "RUN_RESUMED", None,
                            {"run_id": run_id, "resumed_executions": count}, now)
             return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
@@ -2013,6 +2293,16 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 )
             return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
 
+    def _route_default(self, conn, run_id, source, entry, now):
+        from app.http_modes import prepare
+        try:
+            out = prepare(entry, self.settings)
+        except EngineError:
+            return False
+        return self._commit_response_tx(conn, run_id, source=source, status_code=out["status_code"],
+                                        headers=out["headers"], body=out["body"], now=now,
+                                        mode=out.get("body_mode", "json"), meta=out.get("meta"))
+
     def commit_custom_default_response(self, run_id: str, source: str, entry: dict) -> dict:
         """Commit a route-specific default response (document 12 section 3.6)."""
         with self.db.transaction() as conn:
@@ -2021,32 +2311,24 @@ class BuiltinExecutionBackend(ExecutionBackend):
                 raise EngineError(RUN_NOT_FOUND, f"Run not found: {run_id}", details=[{"run_id": run_id}])
             rm = _mapping(row)
             if not int(rm.get("response_committed") or 0):
-                status_code = int(entry.get("status_code", 200))
-                headers = entry.get("headers") or dict(JSON_HEADERS)
-                body = entry.get("body")
-                self._commit_response_tx(
-                    conn, run_id, source=source, status_code=status_code,
-                    headers=headers, body=body, now=time.time(),
-                )
+                self._route_default(conn, run_id, source, entry, time.time())
             return run_row_to_dict(self._get_run_row(conn, run_id))  # type: ignore[return-value]
 
     def get_response(self, run_id: str) -> Optional[dict]:
         with self.db.read() as conn:
-            row = self._get_run_row(conn, run_id)
+            row = conn.execute(text(
+                "SELECT response_committed, response_source, response_status_code, response_headers_json,"
+                " response_body_json, response_body_mode, response_meta_json, response_committed_at"
+                " FROM runs WHERE run_id=:rid"), {"rid": run_id}).first()
         if row is None:
             raise EngineError(RUN_NOT_FOUND, f"Run not found: {run_id}", details=[{"run_id": run_id}])
-        rd = run_row_to_dict(row)
-        assert rd is not None
-        if not rd["response_committed"]:
+        if not row.response_committed:
             return None
         return {
-            "run_id": run_id,
-            "committed": True,
-            "source": rd["response_source"],
-            "status_code": rd["response_status_code"],
-            "headers": rd["response_headers"] or {},
-            "body": rd["response_body"],
-            "committed_at": rd["response_committed_at"],
+            "run_id": run_id, "committed": True, "source": row.response_source,
+            "status_code": row.response_status_code, "headers": json_loads(row.response_headers_json, {}),
+            "body": json_loads(row.response_body_json, None), "body_mode": row.response_body_mode or "json",
+            "meta": json_loads(row.response_meta_json, None), "committed_at": row.response_committed_at,
         }
 
     def get_run_status(self, run_id: str) -> dict:

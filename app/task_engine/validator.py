@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Optional
 
+from app.functions.language import predicate, validate_source
+from app.http_modes import FIELDS, check_config
 from app.core.errors import (
     EXPRESSION_INVALID,
     METHOD_DISABLED,
@@ -66,7 +68,7 @@ CONFIG_KEYS_BY_TYPE = {
     "parallel": {"branches", "failure_policy"},
     "parallel.join": {"parallel_id", "wait_policy"},
     "subflow": {"task_id", "task_version", "input_mapping", "output_mapping", "failure_policy"},
-    "response": {"status_code", "headers", "body"},
+    "response": FIELDS,
 }
 FORBIDDEN_METHOD_CONFIG_KEYS = {
     "plugin_id", "plugin", "plugin_version", "provider", "provider_id", "provider_version",
@@ -148,11 +150,22 @@ def validate_task_draft(raw: Any) -> list[dict]:
         errors.append(_d(None, "entry_node_id", "INVALID_TYPE", "entry_node_id must be a non-empty string"))
     # settings
     settings = raw.get("settings")
+    dc = isinstance(settings,dict) and settings.get("expression_language")=="dc1"
     if settings is not None:
         if not isinstance(settings, dict):
             errors.append(_d(None, "settings", "INVALID_TYPE", "settings must be an object"))
         else:
-            for key in sorted(set(settings.keys()) - SETTINGS_KEYS):
+            if dc:
+                from zoneinfo import ZoneInfo
+                try:
+                    ZoneInfo(settings.get("expression_timezone","UTC"))
+                except (KeyError,ValueError,TypeError):
+                    errors.append(_d(None,"settings.expression_timezone","INVALID_VALUE","Invalid timezone"))
+                if settings.get("expression_clock","run_start") not in ("scheduled","run_start","node_start"):
+                    errors.append(_d(None,"settings.expression_clock","INVALID_VALUE","Unknown clock"))
+                if settings.get("expression_clock")=="scheduled" and raw.get("trigger_types")!=["schedule"]:
+                    errors.append(_d(None,"settings.expression_clock","INVALID_VALUE","Requires schedule-only triggers"))
+            for key in sorted(set(settings.keys()) - SETTINGS_KEYS - ({"expression_language","expression_timezone","expression_clock","function_versions"} if dc else set())):
                 errors.append(_d(None, f"settings.{key}", "UNKNOWN_FIELD", f"unknown settings field '{key}'"))
             for key in SETTINGS_KEYS:
                 if key in settings and (not _is_int(settings[key]) or settings[key] <= 0):
@@ -206,7 +219,10 @@ def validate_task_draft(raw: Any) -> list[dict]:
             errors.append(_d(nid_for_err, "config", "INVALID_TYPE", "config must be an object"))
             continue
         if isinstance(ntype, str) and ntype in NODE_TYPES:
-            _validate_node_config(nid_for_err, ntype, config, errors)
+            if dc:
+                for field,code,msg in validate_source(config):
+                    errors.append(_d(nid_for_err,field,code,msg))
+            _validate_node_config(nid_for_err, ntype, config, errors, dc)
 
     # edges
     edges = raw.get("edges")
@@ -247,8 +263,10 @@ def validate_task_draft(raw: Any) -> list[dict]:
     return errors
 
 
-def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: list[dict]) -> None:
+def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: list[dict], dc=False) -> None:
     allowed = CONFIG_KEYS_BY_TYPE[ntype]
+    if dc and ntype=="loop":
+        allowed=allowed|{"initial_state","update_state","condition","collect"}
     for key in sorted(set(cfg.keys()) - allowed):
         if ntype == "method" and key in FORBIDDEN_METHOD_CONFIG_KEYS:
             errors.append(_d(nid, f"config.{key}", "FORBIDDEN_FIELD",
@@ -305,6 +323,8 @@ def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: lis
                                                  "retry_on supports only 'execution_error' and 'timeout' (business_error is never retried)"))
         return
     if ntype == "condition.if":
+        if dc and isinstance(cfg.get("expression"),str) and predicate(cfg["expression"]):
+            return
         if "expression" not in cfg:
             errors.append(_d(nid, "config.expression", "REQUIRED_FIELD", "condition.if requires an expression"))
         else:
@@ -312,6 +332,21 @@ def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: lis
                 errors.append(_d(nid, f"config.{field}", code, msg))
         return
     if ntype == "condition.case":
+        if dc and "expression" not in cfg:
+            cases=cfg.get("cases")
+            ids={"default"}
+            if not isinstance(cases,list) or not cases or cfg.get("default",True) is not True:
+                errors.append(_d(nid,"config.cases","EXPRESSION_INVALID","Expected ordered cases"))
+                return
+            for case in cases:
+                if not isinstance(case,dict) or set(case)!={"case_id","condition"} or not isinstance(case["case_id"],str) or not case["case_id"] or case["case_id"] in ids:
+                    errors.append(_d(nid,"config.cases","EXPRESSION_INVALID","Invalid predicate case"))
+                    continue
+                ids.add(case["case_id"])
+                cond=case["condition"]
+                if not (isinstance(cond,str) and predicate(cond)) and validate_expression(cond):
+                    errors.append(_d(nid,"config.cases","EXPRESSION_INVALID","Expected boolean expression"))
+            return
         for field, code, msg in validate_case_expression(cfg):
             errors.append(_d(nid, f"config.{field}" if not field.startswith("config.") else field, code, msg))
         if "default" in cfg and not isinstance(cfg["default"], bool):
@@ -319,10 +354,22 @@ def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: lis
         return
     if ntype == "loop":
         mode = cfg.get("mode")
-        if mode != "for_each":
+        conditional=dc and mode in ("while","do_while")
+        if dc:
+            if type(cfg.get("collect",True)) is not bool or not isinstance(cfg.get("update_state",{}),dict):
+                errors.append(_d(nid,"config","INVALID_VALUE","Invalid loop options"))
+            if conditional:
+                cond=cfg.get("condition")
+                if "collection" in cfg or "item_variable" in cfg or not (isinstance(cond,str) and predicate(cond)) and validate_expression(cond):
+                    errors.append(_d(nid,"config.condition","EXPRESSION_INVALID","Expected condition only"))
+            elif "condition" in cfg:
+                errors.append(_d(nid,"config.condition","INVALID_VALUE","for_each cannot have condition"))
+        if not conditional and mode != "for_each":
             errors.append(_d(nid, "config.mode", "REQUIRED_FIELD" if mode is None else "UNSUPPORTED_VALUE",
                              "loop mode must be 'for_each'"))
-        if "collection" not in cfg:
+        if conditional:
+            pass
+        elif "collection" not in cfg:
             errors.append(_d(nid, "config.collection", "REQUIRED_FIELD", "loop requires a collection"))
         else:
             for field, code, msg in validate_value_refs(cfg["collection"], "collection"):
@@ -390,7 +437,15 @@ def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: lis
             errors.append(_d(nid, "config.failure_policy", "INVALID_VALUE", "failure_policy must be 'fail_parent' or 'handle_error'"))
         return
     if ntype == "response":
-        if "status_code" in cfg and (not _is_int(cfg["status_code"]) or not (100 <= cfg["status_code"] <= 599)):
+        try:
+            check_config(cfg)
+        except EngineError as exc:
+            errors.append(_d(nid, "config", "RESPONSE_CONFIG_INVALID", exc.message))
+        for key in ("filename", "location", "status_code"):
+            if key in cfg:
+                for field, code, msg in validate_value_refs(cfg[key], key):
+                    errors.append(_d(nid, f"config.{field}", code, msg))
+        if "status_code" in cfg and not isinstance(cfg["status_code"], dict) and (not _is_int(cfg["status_code"]) or not (100 <= cfg["status_code"] <= 599)):
             errors.append(_d(nid, "config.status_code", "INVALID_VALUE", "status_code must be an integer between 100 and 599"))
         if "headers" in cfg:
             if not isinstance(cfg["headers"], dict):
@@ -485,6 +540,9 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
                     errors.append(_d(nid, f"config.branches[{i}].entry_node_id", "UNKNOWN_NODE_REF",
                                      f"branch entry_node_id '{entry}' does not exist"))
 
+    returns={"body_return"}
+    if defn.settings.get("expression_language")=="dc1":
+        returns.update({"break","continue"})
     # --- port completeness & edge port legality -----------------------------
     for nid, n in nodes.items():
         allowed = allowed_source_ports(n)
@@ -523,7 +581,7 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
                 errors.append(_d(src, f"edges[{i}].target_port", "INVALID_TARGET_PORT",
                                  f"edge to parallel.join '{tgt}' must use target_port equal to one of its branch ids"))
         elif ttype == "loop":
-            if tp not in {"in", "body_return"}:
+            if tp not in returns | {"in"}:
                 errors.append(_d(src, f"edges[{i}].target_port", "INVALID_TARGET_PORT",
                                  f"edge to loop node '{tgt}' supports only target_port 'in' or 'body_return'"))
         else:
@@ -586,7 +644,7 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
                 if body_target in nodes:
                     dfs(body_target, "loop", loop_scope, loop_node=nid)
                 returned = any(
-                    owner.get(e["source"]) == loop_scope and e["target"] == nid and e["target_port"] == "body_return"
+                    owner.get(e["source"]) == loop_scope and e["target"] == nid and e["target_port"] in returns
                     for e in defn.edges
                 )
                 if not returned:
@@ -625,7 +683,7 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
             if tgt not in nodes:
                 continue
             tport = e["target_port"]
-            if kind == "loop" and tgt == loop_node and tport == "body_return":
+            if kind == "loop" and tgt == loop_node and tport in returns:
                 continue
             if kind == "branch" and join is not None and tgt == join["node_id"]:
                 # valid branch termination (port legality validated above)
@@ -636,7 +694,7 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
                 errors.append(_d(nid, "edges", "CROSS_SCOPE_JOIN",
                                  f"edge to parallel.join '{tgt}' is only allowed from its parallel branches"))
                 continue
-            if ttype == "loop" and tport == "body_return":
+            if ttype == "loop" and tport in returns:
                 errors.append(_d(nid, "edges", "INVALID_BODY_RETURN",
                                  f"body_return edge to loop '{tgt}' must originate inside its loop body"))
                 continue
@@ -649,6 +707,20 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
             if nid not in owner:
                 errors.append(_d(nid, "nodes", "UNREACHABLE_NODE", f"node '{nid}' is not reachable from the start node"))
 
+    for nid, node in nodes.items():
+        if node["node_type"] != "response" or node["config"].get("body_mode") not in ("stream","sse"):
+            continue
+        cursor = defn.out_target(nid)
+        seen = set()
+        valid = owner.get(nid) == "root" and defn.trigger_types == ["webhook"]
+        while cursor in nodes and cursor not in seen and nodes[cursor]["node_type"] == "method":
+            seen.add(cursor)
+            cfg = nodes[cursor]["config"]
+            valid = valid and cfg["method_id"] not in ("core.delay","core.wait_for_signal") and not cfg.get("retry")
+            valid = valid and sum(e["target"]==cursor for e in defn.edges)==1
+            cursor = defn.out_target(cursor)
+        if not valid or not seen or nodes.get(cursor,{}).get("node_type")!="end":
+            errors.append(_d(nid,"config","RESPONSE_CONFIG_INVALID","Live output requires webhook-only linear Method suffix"))
     return errors
 
 

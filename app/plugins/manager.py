@@ -7,7 +7,11 @@ State machine for plugin versions (spec 8.4 / 11.4):
 """
 from __future__ import annotations
 
+import hashlib
 import io
+import threading
+from functools import wraps
+from app.audit import record_audit
 import json
 import re
 import shutil
@@ -16,7 +20,10 @@ import zipfile
 from pathlib import Path
 from typing import Any, Optional
 
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
+from app.plugins.pins import active_plugin_runs
+from app.plugins.moves import PackageMoves
+from app.dependencies import published_provider_task_refs
 
 from app.core.config import ENGINE_API_VERSION, Settings
 from app.core.errors import (
@@ -42,10 +49,20 @@ logger = get_logger("plugin")
 ACTIVE_RUN_STATUSES = ("pending", "running", "waiting", "cancelling", "interrupted")
 
 
+def _serialized_change(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._package_lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class PluginManager:
     _MISSING_FILES_ERROR = "plugin files are missing from the plugin directory"
 
     def __init__(self, db: DatabaseBackend, settings: Settings, registry: Any, backend: PluginExecutionBackend) -> None:
+        self._package_lock = threading.RLock()
+        self.moves = PackageMoves(db, settings.plugin_dir)
         self.db = db
         self.settings = settings
         self.registry = registry
@@ -55,11 +72,14 @@ class PluginManager:
     # ------------------------------------------------------------------
     # install-path resolution (portable across machines / operating systems)
     # ------------------------------------------------------------------
+    def package_guard(self):
+        return self._package_lock
+
     def _canonical_install_dir(self, plugin_id: str, version: str) -> Path:
-        return Path(self.settings.plugin_dir) / plugin_id / version
+        return Path(self.settings.plugin_dir).resolve() / plugin_id / version
 
     def _canonical_cold_dir(self, plugin_id: str, version: str) -> Path:
-        return Path(self.settings.plugin_dir) / ".cold" / plugin_id / version
+        return Path(self.settings.plugin_dir).resolve() / ".cold" / plugin_id / version
 
     def _resolve_version_dir(self, plugin_id: str, version: str, stored_path: Optional[str], *,
                              cold: bool = False) -> Optional[str]:
@@ -98,6 +118,19 @@ class PluginManager:
     # ------------------------------------------------------------------
     def is_provider_loaded(self, plugin_id: str, version: str) -> bool:
         return bool(self.backend.get_methods(PluginKey(plugin_id, version)))
+
+    def ensure_frozen_function(self, pin):
+        pid, version = pin["provider_id"], pin["provider_version"]
+        row = self._get_version_row(pid, version)
+        manifest = json.loads(row["manifest_json"])
+        if row["status"] not in ("enabled", "disabled") or not any(
+                (f["function_id"], f["version"]) == (pin["function_id"], pin["version"])
+                for f in manifest.get("functions", [])):
+            raise EngineError(PLUGIN_LOAD_FAILED, "Frozen function is unavailable")
+        path = self.resolve_install_path(pid, version, row.get("install_path"))
+        if not path or not Path(path).is_dir():
+            raise EngineError(PLUGIN_LOAD_FAILED, "Frozen function files are missing")
+        self.backend.load(PackageRef(PluginKey(pid, version), path, manifest))
 
     def get_frozen_descriptor(self, plugin_id: str, version: str, method_id: str, method_version: str):
         key = PluginKey(plugin_id, version)
@@ -198,7 +231,36 @@ class PluginManager:
     # ------------------------------------------------------------------
     # upload
     # ------------------------------------------------------------------
-    def upload_plugin(self, content: bytes, filename: str = "") -> dict:
+    def _check_exports_tx(self, conn, plugin_id, version, manifest):
+        existing = conn.execute(
+            text("SELECT id FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
+            {"pid": plugin_id, "ver": version},
+        ).fetchone()
+        if existing is not None:
+            raise EngineError(PLUGIN_VERSION_EXISTS, f"plugin version {plugin_id}@{version} is already installed",
+                              details=[{"plugin_id": plugin_id, "version": version}])
+        conflicts = self.registry.find_method_conflicts(conn, manifest["methods"])
+        other_rows = conn.execute(
+            text("SELECT plugin_id, version, manifest_json FROM plugin_versions WHERE plugin_id != :pid OR version != :ver"),
+            {"pid": plugin_id, "ver": version},
+        ).fetchall()
+        for r in other_rows:
+            om = json_loads(r._mapping["manifest_json"], {})
+            exports={(x["function_id"],x["version"]) for x in om.get("functions",[])}
+            if any((x["function_id"],x["version"]) in exports for x in manifest.get("functions",[])):
+                raise EngineError(METHOD_CONFLICT,"Function version already registered")
+            for om_method in om.get("methods", []):
+                for m in manifest["methods"]:
+                    if om_method.get("method_id") == m["method_id"] and om_method.get("version") == m["version"]:
+                        conflicts.append({
+                            "method_id": m["method_id"], "version": m["version"],
+                            "conflict_with": {"provider_type": "plugin", "provider_id": r._mapping["plugin_id"],
+                                              "provider_version": r._mapping["version"]},
+                        })
+        if conflicts:
+            raise EngineError(METHOD_CONFLICT, "method_id + version conflict with an already registered provider", details=conflicts)
+
+    def upload_plugin(self, content: bytes, filename: str = "", *, actor="anonymous", request_id=None) -> dict:
         if not content:
             raise EngineError(PLUGIN_INVALID_ZIP, "uploaded file is empty")
         if len(content) > self.settings.max_plugin_zip_bytes:
@@ -267,6 +329,10 @@ class PluginManager:
             if errors:
                 raise EngineError(PLUGIN_MANIFEST_INVALID, "plugin manifest is invalid", details=errors)
             manifest = normalize_manifest(manifest_raw)
+            from app.assets import index_assets
+            members = {n[len(prefix):]: info for info, n in file_infos}
+            manifest["_asset_index"] = index_assets(manifest_raw.get("public_assets", []),
+                lambda n: zf.read(members[n]) if n in members else None, self.settings)
             plugin_id = manifest["plugin_id"]
             version = manifest["version"]
             stripped_files = {norm[len(prefix):] for norm in files}
@@ -289,37 +355,10 @@ class PluginManager:
                         details=[{"method_id": m["method_id"], "entrypoint": m["entrypoint"]}],
                     )
 
-            # conflict checks against DB + staged archives
-            with self.db.read() as conn:
-                existing = conn.execute(
-                    text("SELECT id FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
-                    {"pid": plugin_id, "ver": version},
-                ).fetchone()
-                if existing is not None:
-                    raise EngineError(PLUGIN_VERSION_EXISTS, f"plugin version {plugin_id}@{version} is already installed",
-                                      details=[{"plugin_id": plugin_id, "version": version}])
-                conflicts = self.registry.find_method_conflicts(conn, manifest["methods"])
-                other_rows = conn.execute(
-                    text("SELECT plugin_id, version, manifest_json FROM plugin_versions WHERE plugin_id != :pid OR version != :ver"),
-                    {"pid": plugin_id, "ver": version},
-                ).fetchall()
-            for r in other_rows:
-                om = json_loads(r._mapping["manifest_json"], {})
-                for om_method in om.get("methods", []):
-                    for m in manifest["methods"]:
-                        if om_method.get("method_id") == m["method_id"] and om_method.get("version") == m["version"]:
-                            conflicts.append({
-                                "method_id": m["method_id"], "version": m["version"],
-                                "conflict_with": {"provider_type": "plugin", "provider_id": r._mapping["plugin_id"],
-                                                  "provider_version": r._mapping["version"]},
-                            })
-            if conflicts:
-                raise EngineError(METHOD_CONFLICT, "method_id + version conflict with an already registered provider", details=conflicts)
-
             # extract safely to temp dir, then move into final controlled directory
-            plugin_root = Path(self.settings.plugin_dir)
+            plugin_root = Path(self.settings.plugin_dir).resolve()
             tmp_dir = plugin_root / ".tmp" / uuid.uuid4().hex
-            dest_dir = plugin_root / plugin_id / version
+            dest_dir = self._canonical_install_dir(plugin_id, version)
             try:
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 for info, norm in file_infos:
@@ -332,10 +371,6 @@ class PluginManager:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with open(target, "xb") as fh:
                         fh.write(zf.read(info))
-                if dest_dir.exists():
-                    shutil.rmtree(dest_dir)
-                dest_dir.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(tmp_dir), str(dest_dir))
             except EngineError:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise
@@ -343,27 +378,24 @@ class PluginManager:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 raise EngineError(PLUGIN_INVALID_ZIP, f"failed to extract plugin ZIP: {exc}") from exc
 
-            now = now_ts()
-            try:
-                with self.db.transaction() as conn:
-                    existing = conn.execute(
-                        text("SELECT id FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
-                        {"pid": plugin_id, "ver": version},
-                    ).fetchone()
-                    if existing is not None:
-                        raise EngineError(PLUGIN_VERSION_EXISTS, f"plugin version {plugin_id}@{version} is already installed")
-                    self.db.upsert_plugin_tx(conn, {
-                        "pid": plugin_id, "name": manifest["name"], "desc": manifest["description"], "now": now,
-                    })
-                    conn.execute(
-                        text("INSERT INTO plugin_versions (id, plugin_id, version, status, manifest_json, install_path, cold_path, last_error, created_at, updated_at)"
-                             " VALUES (:id, :pid, :ver, 'uploaded', :manifest, :path, NULL, NULL, :now, :now)"),
-                        {"id": new_id("plgv_"), "pid": plugin_id, "ver": version,
-                         "manifest": json_dumps(manifest), "path": str(dest_dir), "now": now},
-                    )
-            except Exception:
-                shutil.rmtree(dest_dir, ignore_errors=True)
-                raise
+            manifest_digest = hashlib.sha256(json_dumps(manifest).encode("utf-8")).hexdigest()
+            with self._package_lock:
+                now = now_ts()
+                try:
+                    with self.moves.writer(tmp_dir, dest_dir, manifest_digest=manifest_digest) as conn:
+                        self._check_exports_tx(conn, plugin_id, version, manifest)
+                        self.db.upsert_plugin_tx(conn, {
+                            "pid": plugin_id, "name": manifest["name"], "desc": manifest["description"], "now": now,
+                        })
+                        conn.execute(
+                            text("INSERT INTO plugin_versions (id, plugin_id, version, status, manifest_json, install_path, cold_path, last_error, created_at, updated_at)"
+                                 " VALUES (:id, :pid, :ver, 'uploaded', :manifest, :path, NULL, NULL, :now, :now)"),
+                            {"id": new_id("plgv_"), "pid": plugin_id, "ver": version,
+                             "manifest": json_dumps(manifest), "path": str(dest_dir), "now": now},
+                        )
+                        record_audit(conn, actor, request_id, "PLUGIN_UPLOAD", "plugin", plugin_id, version)
+                finally:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
         logger.info("uploaded plugin %s@%s (%s)", plugin_id, version, filename)
         return self.get_plugin_version(plugin_id, version)
 
@@ -472,6 +504,7 @@ class PluginManager:
             "entrypoint": manifest.get("entrypoint"),
             "install_path": row.get("install_path"),
             "cold_path": row.get("cold_path"),
+            "public_assets": manifest.get("_asset_index", {}),
             "methods": methods,
         })
         return out
@@ -518,7 +551,7 @@ class PluginManager:
             },
         )
 
-    def enable_plugin(self, plugin_id: str, version: str) -> dict:
+    def enable_plugin(self, plugin_id: str, version: str, *, actor="anonymous", request_id=None) -> dict:
         row = self._get_version_row(plugin_id, version)
         status = row["status"]
         if status == "enabled":
@@ -593,6 +626,7 @@ class PluginManager:
                         text("UPDATE plugin_versions SET status='enabled', last_error=NULL, updated_at=:now WHERE plugin_id=:pid AND version=:ver"),
                         {"now": now, "pid": plugin_id, "ver": version},
                     )
+                    record_audit(conn, actor, request_id, "PLUGIN_ENABLE", "plugin", plugin_id, version)
             if conflicts:
                 raise EngineError(METHOD_CONFLICT, f"cannot enable plugin {plugin_id}@{version}: method conflict", details=conflicts)
         except BaseException:
@@ -602,7 +636,8 @@ class PluginManager:
         logger.info("enabled plugin %s@%s", plugin_id, version)
         return self.get_plugin_version(plugin_id, version)
 
-    def disable_plugin(self, plugin_id: str, version: str) -> dict:
+    @_serialized_change
+    def disable_plugin(self, plugin_id: str, version: str, *, actor="anonymous", request_id=None) -> dict:
         row = self._get_version_row(plugin_id, version)
         if row["status"] == "disabled":
             return self.get_plugin_version(plugin_id, version)
@@ -619,25 +654,19 @@ class PluginManager:
                 text("UPDATE method_registry SET status='disabled', updated_at=:now WHERE provider_type='plugin' AND provider_id=:pid AND provider_version=:ver"),
                 {"now": now, "pid": plugin_id, "ver": version},
             )
+            record_audit(conn, actor, request_id, "PLUGIN_DISABLE", "plugin", plugin_id, version)
         logger.info("disabled plugin %s@%s", plugin_id, version)
         return self.get_plugin_version(plugin_id, version)
 
-    def _active_runs_using(self, conn, plugin_id: str, version: str) -> list[str]:
-        rows = conn.execute(
-            text("SELECT run_id, dependency_snapshot_json FROM runs WHERE status IN :statuses")
-            .bindparams(bindparam("statuses", expanding=True)),
-            {"statuses": list(ACTIVE_RUN_STATUSES)},
-        ).fetchall()
-        active = []
-        for r in rows:
-            snap = json_loads(r._mapping["dependency_snapshot_json"], {}) or {}
-            for m in snap.get("methods", []):
-                if m.get("provider_type") == "plugin" and m.get("provider_id") == plugin_id and m.get("provider_version") == version:
-                    active.append(r._mapping["run_id"])
-                    break
-        return active
+    def _guard_import(self,plugin_id,version):
+        with self.db.read() as conn:
+            pending=conn.scalar(text("SELECT 1 FROM bundle_operations o JOIN bundle_plans p ON p.plan_id=o.plan_id WHERE p.plugin_id=:pid AND p.plugin_version=:ver AND o.phase IN ('PREPARED','RECOVERY_REQUIRED')"),dict(pid=plugin_id,ver=version))
+        if pending:
+            raise EngineError(INVALID_STATE,"Pending bundle operation requires this package")
 
-    def uninstall_plugin(self, plugin_id: str, version: str) -> dict:
+    @_serialized_change
+    def uninstall_plugin(self, plugin_id: str, version: str, *, actor="anonymous", request_id=None) -> dict:
+        self._guard_import(plugin_id,version)
         row = self._get_version_row(plugin_id, version)
         status = row["status"]
         if status == "uninstalled":
@@ -646,22 +675,21 @@ class PluginManager:
             raise EngineError(INVALID_STATE, f"plugin version {plugin_id}@{version} in status '{status}' cannot be uninstalled",
                               details=[{"plugin_id": plugin_id, "version": version, "status": status}])
         with self.db.read() as conn:
-            active = self._active_runs_using(conn, plugin_id, version)
+            active = active_plugin_runs(conn, plugin_id, version)
         if active:
             raise EngineError(PLUGIN_DEPENDENCY_ACTIVE_RUN,
                               f"plugin {plugin_id}@{version} is still required by active or recoverable runs",
                               details=[{"plugin_id": plugin_id, "version": version, "run_ids": active}])
-        cold_dir = Path(self.settings.plugin_dir) / ".cold" / plugin_id / version
+        cold_dir = self._canonical_cold_dir(plugin_id, version)
         install_path = self._resolve_version_dir(plugin_id, version, row.get("install_path"))
-        cold_path: Optional[str] = None
-        if install_path and Path(install_path).is_dir():
-            if cold_dir.exists():
-                shutil.rmtree(cold_dir)
-            cold_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(install_path, str(cold_dir))
-            cold_path = str(cold_dir)
-        now = now_ts()
-        with self.db.transaction() as conn:
+        source = Path(install_path) if install_path and Path(install_path).is_dir() else None
+        if source and source.absolute() != self._canonical_install_dir(plugin_id, version).absolute():
+            raise EngineError(INVALID_STATE, "Unexpected installation directory")
+        cold_path = str(cold_dir) if source else None
+        with self.moves.writer(source, cold_dir) as conn:
+            if active_plugin_runs(conn, plugin_id, version):
+                raise EngineError(PLUGIN_DEPENDENCY_ACTIVE_RUN, "Plugin is in use")
+            now = now_ts()
             conn.execute(
                 text("UPDATE plugin_versions SET status='uninstalled', install_path=NULL, cold_path=:cold, updated_at=:now WHERE plugin_id=:pid AND version=:ver"),
                 {"cold": cold_path or row.get("cold_path"), "now": now, "pid": plugin_id, "ver": version},
@@ -670,39 +698,47 @@ class PluginManager:
                 text("UPDATE method_registry SET status='disabled', updated_at=:now WHERE provider_type='plugin' AND provider_id=:pid AND provider_version=:ver"),
                 {"now": now, "pid": plugin_id, "ver": version},
             )
+            record_audit(conn, actor, request_id, "PLUGIN_UNINSTALL", "plugin", plugin_id, version)
         self.backend.unload(PluginKey(plugin_id, version))
         logger.info("uninstalled plugin %s@%s", plugin_id, version)
         return self.get_plugin_version(plugin_id, version)
 
-    def delete_plugin_version(self, plugin_id: str, version: str) -> dict:
+    @_serialized_change
+    def delete_plugin_version(self, plugin_id: str, version: str, *, actor="anonymous", request_id=None) -> dict:
+        self._guard_import(plugin_id,version)
         row = self._get_version_row_or_none(plugin_id, version)
         if row is None:
             raise EngineError(PLUGIN_NOT_FOUND, f"plugin {plugin_id}@{version} not found",
                               details=[{"plugin_id": plugin_id, "version": version}])
         with self.db.read() as conn:
-            active = self._active_runs_using(conn, plugin_id, version)
-            task_refs_rows = conn.execute(
-                text("SELECT tv.task_id, tv.version AS task_version, tv.status, d.method_id, d.method_version"
-                     " FROM task_version_dependencies d JOIN task_versions tv ON tv.id = d.task_version_id"
-                     " WHERE d.provider_type='plugin' AND d.provider_id=:pid AND d.provider_version=:ver"
-                     " AND tv.status IN ('published', 'deprecated')"),
-                {"pid": plugin_id, "ver": version},
-            ).fetchall()
+            active = active_plugin_runs(conn, plugin_id, version)
+            task_refs_rows = published_provider_task_refs(conn, "plugin", plugin_id, version)
         if active:
             raise EngineError(PLUGIN_DEPENDENCY_ACTIVE_RUN,
                               f"plugin {plugin_id}@{version} is still required by active or recoverable runs",
                               details=[{"plugin_id": plugin_id, "version": version, "run_ids": active}])
         if task_refs_rows:
             refs = [
-                {"task_id": r._mapping["task_id"], "task_version": r._mapping["task_version"], "status": r._mapping["status"],
-                 "method_id": r._mapping["method_id"], "method_version": r._mapping["method_version"]}
+                {"task_id": r["task_id"], "task_version": r["task_version"], "status": r["status"],
+                 "method_id": r["method_id"], "method_version": r["method_version"],
+                 "kind": r["dependency"].kind, "identifier": r["dependency"].identifier}
                 for r in task_refs_rows
             ]
             raise EngineError(PLUGIN_DEPENDENCY_TASK_REF,
                               f"plugin {plugin_id}@{version} is still referenced by published or deprecated Task versions",
                               details=refs)
         now = now_ts()
-        with self.db.transaction() as conn:
+        cold = row["status"] == "uninstalled"
+        path = self._canonical_cold_dir(plugin_id, version) if cold else self._canonical_install_dir(plugin_id, version)
+        stored = row.get("cold_path" if cold else "install_path")
+        if path.exists() and (not stored or Path(stored).absolute() != path.absolute()):
+            raise EngineError(INVALID_STATE, "Package directory ownership mismatch")
+        trash = Path(self.settings.plugin_dir).resolve() / ".trash" / uuid.uuid4().hex
+        with self.moves.writer(path if path.is_dir() else None, trash) as conn:
+            if published_provider_task_refs(conn, "plugin", plugin_id, version):
+                raise EngineError(PLUGIN_DEPENDENCY_TASK_REF, "Plugin is referenced by a task")
+            if active_plugin_runs(conn, plugin_id, version):
+                raise EngineError(PLUGIN_DEPENDENCY_ACTIVE_RUN, "Plugin is in use")
             conn.execute(
                 text("DELETE FROM method_registry WHERE provider_type='plugin' AND provider_id=:pid AND provider_version=:ver"),
                 {"pid": plugin_id, "ver": version},
@@ -714,18 +750,7 @@ class PluginManager:
             remaining = conn.execute(text("SELECT COUNT(*) AS c FROM plugin_versions WHERE plugin_id=:pid"), {"pid": plugin_id}).fetchone()._mapping["c"]
             if remaining == 0:
                 conn.execute(text("DELETE FROM plugins WHERE plugin_id=:pid"), {"pid": plugin_id})
-        # physical cleanup (paths are always inside the controlled plugin dir)
-        root = Path(self.settings.plugin_dir).resolve()
-        for p in (row.get("install_path"), row.get("cold_path")):
-            if not p:
-                continue
-            pp = Path(p).resolve()
-            try:
-                pp.relative_to(root)
-            except ValueError:
-                continue
-            if pp.is_dir():
-                shutil.rmtree(pp, ignore_errors=True)
+            record_audit(conn, actor, request_id, "PLUGIN_DELETE", "plugin", plugin_id, version)
         self.backend.unload(PluginKey(plugin_id, version))
         logger.info("deleted plugin version %s@%s", plugin_id, version)
         return {"plugin_id": plugin_id, "version": version, "deleted": True, "deleted_at": ts_to_iso(now)}

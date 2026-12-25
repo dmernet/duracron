@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -19,6 +20,33 @@ from .urls import sqlite_path_from_url
 from .leases import SQLiteJobLeaseStore
 
 
+class SQLiteTimings:
+    """Per-operation monotonic timings without SQL text or parameter values."""
+
+    FIELDS = ("enqueue_ms", "lock_wait_ms", "connect_ms", "begin_ms", "end_ms", "total_ms")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._operations: dict[str, dict[str, float]] = {}
+
+    def record(self, operation: str, **values: float) -> None:
+        with self._lock:
+            row = self._operations.setdefault(
+                operation, {"count": 0, **{name: 0.0 for name in self.FIELDS}}
+            )
+            row["count"] += 1
+            for name, value in values.items():
+                row[name] = row.get(name, 0.0) + max(0.0, float(value))
+
+    def snapshot(self) -> dict[str, dict[str, float]]:
+        with self._lock:
+            return {operation: dict(row) for operation, row in self._operations.items()}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._operations.clear()
+
+
 class SQLiteDatabaseBackend:
     def __init__(self, url: str) -> None:
         self.leases = SQLiteJobLeaseStore()
@@ -26,6 +54,7 @@ class SQLiteDatabaseBackend:
         self.path = sqlite_path_from_url(url)
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self.timings = SQLiteTimings()
         self.engine: Engine = create_engine(
             url,
             connect_args={"check_same_thread": False, "timeout": 30},
@@ -49,31 +78,82 @@ class SQLiteDatabaseBackend:
     @contextmanager
     def transaction(self) -> Iterator[Connection]:
         """Short write transaction with BEGIN IMMEDIATE (serialised)."""
+        started = time.monotonic()
+        lock_started = time.monotonic()
         with self._lock:
-            conn = self._connect_autocommit()
+            acquired = time.monotonic()
+            conn: Optional[Connection] = None
+            connect_ms = begin_ms = end_ms = 0.0
             try:
+                connect_started = time.monotonic()
+                conn = self._connect_autocommit()
+                connect_ms = (time.monotonic() - connect_started) * 1000
+                begin_started = time.monotonic()
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
+                begin_ms = (time.monotonic() - begin_started) * 1000
                 try:
                     yield conn
                 except BaseException:
+                    end_started = time.monotonic()
                     try:
                         conn.exec_driver_sql("ROLLBACK")
                     except Exception:
                         pass
+                    end_ms = (time.monotonic() - end_started) * 1000
                     raise
                 else:
+                    end_started = time.monotonic()
                     conn.exec_driver_sql("COMMIT")
+                    end_ms = (time.monotonic() - end_started) * 1000
             finally:
-                conn.close()
+                if conn is not None:
+                    conn.close()
+                finished = time.monotonic()
+                self.timings.record(
+                    "transaction",
+                    enqueue_ms=(lock_started - started) * 1000,
+                    lock_wait_ms=(acquired - lock_started) * 1000,
+                    connect_ms=connect_ms,
+                    begin_ms=begin_ms,
+                    end_ms=end_ms,
+                    total_ms=(finished - started) * 1000,
+                )
 
     @contextmanager
     def read(self) -> Iterator[Connection]:
-        with self._lock:
+        # File-backed WAL readers share one snapshot per read unit. No writer mutex.
+        started = time.monotonic()
+        conn: Optional[Connection] = None
+        connect_ms = begin_ms = end_ms = 0.0
+        try:
+            connect_started = time.monotonic()
             conn = self._connect_autocommit()
+            connect_ms = (time.monotonic() - connect_started) * 1000
+            begin_started = time.monotonic()
+            conn.exec_driver_sql("BEGIN")
+            begin_ms = (time.monotonic() - begin_started) * 1000
             try:
                 yield conn
             finally:
+                end_started = time.monotonic()
+                conn.exec_driver_sql("ROLLBACK")
+                end_ms = (time.monotonic() - end_started) * 1000
+        finally:
+            if conn is not None:
                 conn.close()
+            finished = time.monotonic()
+            self.timings.record(
+                "read",
+                enqueue_ms=0.0,
+                lock_wait_ms=0.0,
+                connect_ms=connect_ms,
+                begin_ms=begin_ms,
+                end_ms=end_ms,
+                total_ms=(finished - started) * 1000,
+            )
+
+    def timing_stats(self) -> dict[str, dict[str, float]]:
+        return self.timings.snapshot()
 
     # --- small helpers ------------------------------------------------------
     @staticmethod
@@ -95,10 +175,13 @@ class SQLiteDatabaseBackend:
         return True
 
     def create_all(self) -> None:
-        from app.storage.models import metadata
+        from app.storage.models import metadata, initialize_stream_budget
 
         with self._lock:
             metadata.create_all(self.engine)
+            with self.transaction() as conn:
+                if conn.exec_driver_sql("SELECT 1 FROM stream_budget WHERE id=1").first() is None:
+                    initialize_stream_budget(conn)
 
     def dispose(self) -> None:
         self.engine.dispose()

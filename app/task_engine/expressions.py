@@ -186,14 +186,42 @@ def resolve_ref(path: str, root: dict) -> Any:
 
 def resolve_value(value: Any, root: dict) -> Any:
     """Recursively resolve `$ref` objects embedded in objects / arrays."""
+    if isinstance(value,str) and "${" in value and "_dc1" in root:
+        return root["_dc1"].render(value,root)
     if isinstance(value, dict):
+        if "_dc1" in root and ("$secret" in value or "$artifact" in value):
+            return value.copy()
         if "$ref" in value:
             if len(value) > 1:
                 raise EngineError(EXPRESSION_INVALID, "a $ref object must contain only the $ref key")
             return resolve_ref(value["$ref"], root)
-        return {k: resolve_value(v, root) for k, v in value.items()}
+        result, misses = {}, None
+        for k, v in value.items():
+            try:
+                result[k] = resolve_value(v, root)
+            except Exception as exc:
+                from app.functions.registry import NeedValue, collect_needs
+                if not isinstance(exc, NeedValue):
+                    raise
+                misses = exc if misses is None else collect_needs(misses, exc)
+                result[k] = None
+        if misses is not None:
+            raise misses
+        return result
     if isinstance(value, list):
-        return [resolve_value(v, root) for v in value]
+        result, misses = [], None
+        for v in value:
+            try:
+                result.append(resolve_value(v, root))
+            except Exception as exc:
+                from app.functions.registry import NeedValue, collect_needs
+                if not isinstance(exc, NeedValue):
+                    raise
+                misses = exc if misses is None else collect_needs(misses, exc)
+                result.append(None)
+        if misses is not None:
+            raise misses
+        return result
     return value
 
 
@@ -293,6 +321,9 @@ def apply_binary(op: str, left: Any, right: Any) -> bool:
 
 def evaluate_expression(expr: Any, root: dict) -> bool:
     """Evaluate a condition expression to a boolean."""
+    if isinstance(expr,str) and "_dc1" in root:
+        from app.functions.language import boolean
+        return boolean(resolve_value(expr,root))
     if not isinstance(expr, dict):
         raise EngineError(EXPRESSION_INVALID, "expression must be an object")
     op = expr.get("operator")
@@ -335,6 +366,8 @@ def evaluate_expression(expr: Any, root: dict) -> bool:
 
 def evaluate_case(config: dict, root: dict) -> str:
     """Return the matched case_id or 'default'."""
+    if "expression" not in config and "_dc1" in root:
+        return next((c["case_id"] for c in config["cases"] if evaluate_expression(c["condition"],root)),"default")
     subject = resolve_value(config.get("expression"), root)
     for case in config.get("cases", []):
         op = case.get("operator")

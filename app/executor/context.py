@@ -39,6 +39,7 @@ def build_context_root(state: dict, token: dict, run_ctx: dict) -> dict:
                 nodes_view.setdefault(nid, {})["error"] = err
             if stype == "iteration":
                 loop_view = {
+                    "state": state["scopes"][sc["loop_scope_id"]].get("state",{}),
                     "item": sc.get("item"),
                     "index": sc.get("index"),
                     "nodes": _nodes_map(sc),
@@ -74,4 +75,13 @@ def build_context_root(state: dict, token: dict, run_ctx: dict) -> dict:
         if "error" in nv:
             sub["error"] = nv["error"]
         root["subflow"] = sub
+    if run_ctx.get("dc1"):
+        from app.functions.language import Evaluation
+        if loop_view is not None:
+            for sid in reversed(token.get("scope_path",[])):
+                if state["scopes"][sid]["type"]=="iteration":
+                    if state["scopes"][state["scopes"][sid]["loop_scope_id"]].get("conditional"):
+                        loop_view.pop("item",None)
+                    break
+        root["_dc1"]=Evaluation(run_ctx["dc1"],run_ctx["instant"],run_ctx.get("cancelled"))
     return root

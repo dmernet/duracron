@@ -25,7 +25,7 @@ _LEGACY_PREFIXES = ("/tasks", "/runs", "/methods", "/plugins", "/routes", "/sche
 
 # Unversioned surfaces (never get deprecation headers, never under /api/v1).
 _UNVERSIONED_PREFIXES = (
-    "/webhooks", "/healthz", "/readyz", "/metrics", "/openapi.json", "/docs",
+    "/webhook-streams", "/assets", "/webhooks", "/healthz", "/readyz", "/metrics", "/openapi.json", "/docs",
     "/redoc", "/debug",
 )
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from sqlalchemy import text
+from app.dependencies import active_provider_runs, published_provider_task_refs, task_dependency_rows
 
 from app.core.errors import (
     METHOD_VERSION_NOT_FOUND,
@@ -87,6 +88,15 @@ def task_version_diff(db: DatabaseBackend, task_id: str, version: str, against: 
             changes.append({"path": f"/{_escape(field)}", "change_type": "changed",
                             "before": lv, "after": rv})
 
+    from app.functions.registry import published_functions
+    with db.read() as conn:
+        before = published_functions(conn, task_id, version)
+        after = published_functions(conn, task_id, against)
+    for fid in sorted(before.keys() | after.keys()):
+        if before.get(fid) != after.get(fid):
+            changes.append({"path": "/functions/" + _escape(fid),
+                            "change_type": "added" if fid not in before else "removed" if fid not in after else "changed",
+                            "before": before.get(fid), "after": after.get(fid)})
     changes.sort(key=lambda c: c["path"])
     summary = {
         "nodes_added": sum(1 for c in changes if c["path"].startswith("/nodes/") and c["change_type"] == "added"),
@@ -113,23 +123,26 @@ def version_dependencies(db: DatabaseBackend, registry: Any, task_id: str, versi
     status = m["status"]
     items: list[dict] = []
     unresolved: list[dict] = []
+    functions = []
     if status in ("published", "deprecated"):
         with db.read() as conn:
-            deps = conn.execute(
-                text("SELECT * FROM task_version_dependencies WHERE task_version_id=:id"),
-                {"id": m["id"]},
-            ).fetchall()
-        for d in deps:
-            dm = dict(d._mapping)
-            reg = registry.get_method_row(dm["method_id"], dm["method_version"])
+            deps = task_dependency_rows(conn, m["id"])
+        for dm in deps:
+            if dm.kind == "function":
+                functions.append(dict(
+                    function_id=dm.identifier, version=dm.version,
+                    provider_id=dm.provider_id, provider_version=dm.provider_version,
+                ))
+                continue
+            reg = registry.get_method_row(dm.identifier, dm.version)
             if reg is None:
-                unresolved.append({"method_id": dm["method_id"], "method_version": dm["method_version"],
+                unresolved.append({"method_id": dm.identifier, "method_version": dm.version,
                                    "reason": "METHOD_NOT_REGISTERED"})
             else:
                 items.append({
-                    "method_id": dm["method_id"], "method_version": dm["method_version"],
-                    "provider_type": dm["provider_type"], "provider_id": dm["provider_id"],
-                    "provider_version": dm["provider_version"], "status": reg["status"],
+                    "method_id": dm.identifier, "method_version": dm.version,
+                    "provider_type": dm.provider_type, "provider_id": dm.provider_id,
+                    "provider_version": dm.provider_version, "status": reg["status"],
                 })
         persisted = True
     else:
@@ -150,11 +163,12 @@ def version_dependencies(db: DatabaseBackend, registry: Any, task_id: str, versi
                     "provider_version": reg["provider_version"], "status": reg["status"],
                 })
         persisted = False
+    functions.sort(key=lambda x: (x["function_id"], x["version"]))
     items.sort(key=lambda x: (x["method_id"], x["method_version"]))
     unresolved.sort(key=lambda x: (x["method_id"], x["method_version"]))
     return {
         "task_id": task_id, "version": version, "status": status,
-        "definition_hash": m["definition_hash"], "persisted": persisted,
+        "definition_hash": m["definition_hash"], "persisted": persisted, "functions": functions,
         "items": items, "unresolved": unresolved,
     }
 
@@ -168,45 +182,60 @@ def method_version_usages(db: DatabaseBackend, registry: Any, method_id: str, ve
     statuses = None
     if status_filter:
         statuses = {s for s in status_filter.split(",") if s in ("draft", "published", "deprecated")}
-    matches: list[dict] = []
+    matches: dict[tuple[str, str], dict] = {}
     with db.read() as conn:
-        dep_rows = conn.execute(
-            text("SELECT tv.task_id, tv.version, tv.status, tv.definition_hash"
-                 " FROM task_version_dependencies d JOIN task_versions tv ON tv.id = d.task_version_id"
-                 " WHERE d.method_id=:mid AND d.method_version=:ver"),
-            {"mid": method_id, "ver": version},
-        ).fetchall()
-        for r in dep_rows:
-            m = dict(r._mapping)
-            if statuses is None or m["status"] in statuses:
-                if task_id is None or m["task_id"] == task_id:
-                    matches.append({"task_id": m["task_id"], "version": m["version"],
-                                    "status": m["status"], "definition_hash": m["definition_hash"]})
-        # draft scans
-        drafts = conn.execute(text("SELECT * FROM task_versions WHERE status='draft'")).fetchall()
-        for r in drafts:
-            dm = dict(r._mapping)
-            definition = json_loads(dm["definition_json"], {})
-            for node in definition.get("nodes", []):
-                cfg = node.get("config") or {}
-                if (node.get("node_type") == "method" and cfg.get("method_id") == method_id
-                        and cfg.get("method_version") == version):
-                    if (statuses is None or "draft" in statuses) and (task_id is None or dm["task_id"] == task_id):
-                        if not any(x["task_id"] == dm["task_id"] and x["version"] == dm["version"] for x in matches):
-                            matches.append({"task_id": dm["task_id"], "version": dm["version"],
-                                            "status": "draft", "definition_hash": dm["definition_hash"]})
-                    break
-    matches.sort(key=lambda x: (x["task_id"], x["version"]))
-    total = len(matches)
+        dep_sql = (
+            "SELECT tv.task_id, tv.version, tv.status, tv.definition_hash"
+            " FROM task_version_dependencies d JOIN task_versions tv ON tv.id = d.task_version_id"
+            " WHERE d.method_id=:mid AND d.method_version=:ver"
+        )
+        params: dict[str, Any] = {"mid": method_id, "ver": version}
+        if task_id is not None:
+            dep_sql += " AND tv.task_id=:tid"
+            params["tid"] = task_id
+        for r in conn.execute(text(dep_sql), params):
+            m = r._mapping
+            if statuses is not None and m["status"] not in statuses:
+                continue
+            matches[(m["task_id"], m["version"])] = {
+                "task_id": m["task_id"], "version": m["version"],
+                "status": m["status"], "definition_hash": m["definition_hash"],
+            }
+        # Draft definitions are not fully mirrored in the dependency table; decode
+        # them only when draft results can be part of the answer.
+        if statuses is None or "draft" in statuses:
+            draft_sql = (
+                "SELECT task_id, version, definition_json, definition_hash"
+                " FROM task_versions WHERE status='draft'"
+            )
+            if task_id is not None:
+                draft_sql += " AND task_id=:tid"
+            for r in conn.execute(text(draft_sql), {"tid": task_id} if task_id is not None else {}):
+                dm = r._mapping
+                key = (dm["task_id"], dm["version"])
+                if key in matches and matches[key]["status"] == "draft":
+                    continue
+                definition = json_loads(dm["definition_json"], {})
+                for node in definition.get("nodes", []):
+                    cfg = node.get("config") or {}
+                    if (node.get("node_type") == "method" and cfg.get("method_id") == method_id
+                            and cfg.get("method_version") == version):
+                        matches[key] = {
+                            "task_id": dm["task_id"], "version": dm["version"],
+                            "status": "draft", "definition_hash": dm["definition_hash"],
+                        }
+                        break
+    ordered = [matches[key] for key in sorted(matches)]
+    total = len(ordered)
     start = (page - 1) * page_size
     return {"total": total, "page": page, "page_size": page_size,
-            "items": matches[start:start + page_size]}
+            "items": ordered[start:start + page_size]}
 
 
 def plugin_version_usages(db: DatabaseBackend, plugin_id: str, version: str) -> dict:
     with db.read() as conn:
         pv = conn.execute(
-            text("SELECT * FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
+            text("SELECT 1 FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
             {"pid": plugin_id, "ver": version},
         ).fetchone()
     if pv is None:
@@ -216,41 +245,33 @@ def plugin_version_usages(db: DatabaseBackend, plugin_id: str, version: str) -> 
     routes: list[dict] = []
     schedules: list[dict] = []
     with db.read() as conn:
-        dep_rows = conn.execute(
-            text("SELECT tv.task_id, tv.version, tv.status, tv.definition_hash"
-                 " FROM task_version_dependencies d JOIN task_versions tv ON tv.id = d.task_version_id"
-                 " WHERE d.provider_type='plugin' AND d.provider_id=:pid AND d.provider_version=:ver"
-                 " AND tv.status IN ('published','deprecated')"),
-            {"pid": plugin_id, "ver": version},
-        ).fetchall()
-        for r in dep_rows:
-            m = dict(r._mapping)
-            task_versions.append({"task_id": m["task_id"], "version": m["version"],
-                                  "status": m["status"], "definition_hash": m["definition_hash"]})
-            rroutes = conn.execute(
-                text("SELECT * FROM routes WHERE task_id=:tid AND task_version=:ver"),
-                {"tid": m["task_id"], "ver": m["version"]},
-            ).fetchall()
-            for rr in rroutes:
-                rm = dict(rr._mapping)
-                routes.append({"route_id": rm["route_id"], "path": rm["path"], "http_method": rm["http_method"],
-                               "enabled": bool(int(rm.get("enabled") or 0)), "task_id": rm["task_id"],
-                               "task_version": rm["task_version"]})
-            ssched = conn.execute(
-                text("SELECT * FROM schedules WHERE task_id=:tid AND task_version=:ver"),
-                {"tid": m["task_id"], "ver": m["version"]},
-            ).fetchall()
-            for sr in ssched:
-                sm = dict(sr._mapping)
-                schedules.append({"schedule_id": sm["schedule_id"], "name": sm["name"],
-                                  "enabled": bool(int(sm.get("enabled") or 0)), "task_id": sm["task_id"],
-                                  "task_version": sm["task_version"]})
-        active = conn.execute(
-            text("SELECT COUNT(*) AS c FROM runs WHERE status IN"
-                 " ('pending','running','waiting','cancelling','interrupted')"
-                 " AND dependency_snapshot_json LIKE :pat"),
-            {"pat": f'%"provider_id": "{plugin_id}"%'},
-        ).fetchone()._mapping["c"]
+        refs = published_provider_task_refs(conn, "plugin", plugin_id, version)
+        seen_versions: set[tuple[str, str]] = set()
+        for ref in refs:
+            key = (ref["task_id"], ref["task_version"])
+            if key in seen_versions:
+                continue
+            seen_versions.add(key)
+            task_versions.append({
+                "task_id": ref["task_id"], "version": ref["task_version"],
+                "status": ref["status"], "definition_hash": ref["definition_hash"],
+            })
+        def related(table):
+            return conn.execute(text(
+                f"SELECT resource.* FROM {table} resource JOIN ("
+                " SELECT DISTINCT tv.task_id,tv.version FROM task_version_dependencies d"
+                " JOIN task_versions tv ON tv.id=d.task_version_id WHERE d.provider_type='plugin'"
+                " AND d.provider_id=:pid AND d.provider_version=:ver AND tv.status IN ('published','deprecated')"
+                ") refs ON refs.task_id=resource.task_id AND refs.version=resource.task_version"),
+                {"pid": plugin_id, "ver": version}).mappings()
+
+        for row in related("routes"):
+            routes.append(dict(route_id=row.route_id, path=row.path, http_method=row.http_method,
+                               enabled=bool(row.enabled), task_id=row.task_id, task_version=row.task_version))
+        for row in related("schedules"):
+            schedules.append(dict(schedule_id=row.schedule_id, name=row.name, enabled=bool(row.enabled),
+                                  task_id=row.task_id, task_version=row.task_version))
+        active = len(active_provider_runs(conn, "plugin", plugin_id, version))
     task_versions.sort(key=lambda x: x["task_id"])
     routes.sort(key=lambda x: x["route_id"])
     schedules.sort(key=lambda x: x["schedule_id"])

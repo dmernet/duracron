@@ -124,8 +124,17 @@ def validate_manifest(manifest: Any, current_api_version: str = ENGINE_API_VERSI
     elif not entrypoint.endswith(".py"):
         err("entrypoint", "PLUGIN_MANIFEST_INVALID", "entrypoint must reference a .py file or '<module>:<attr>'")
 
-    methods = manifest.get("methods")
-    if not isinstance(methods, list) or not methods:
+    revision=manifest.get("manifest_version",1)
+    if type(revision) is not int or revision not in (1,2) or "functions" in manifest and revision!=2:
+        err("manifest_version","PLUGIN_MANIFEST_INVALID","Function exports require manifest revision 2")
+    if revision==2:
+        from app.functions.registry import validate_exports
+        try:
+            validate_exports(manifest,parse_semver)
+        except Exception:
+            err("functions","PLUGIN_MANIFEST_INVALID","Invalid function declaration")
+    methods = manifest.get("methods",[])
+    if not isinstance(methods, list) or not methods and not manifest.get("functions"):
         err("methods", "PLUGIN_MANIFEST_INVALID", "methods must be a non-empty array")
         return errors
     seen: set[tuple[str, str]] = set()
@@ -201,6 +210,8 @@ def normalize_manifest(manifest: dict) -> dict:
         "entrypoint": manifest.get("entrypoint", "__init__.py"),
         "methods": methods,
     }
+    if manifest.get("manifest_version")==2:
+        result.update(manifest_version=2,functions=manifest.get("functions",[]))
     if "resources" in manifest:
         result["resources"] = manifest["resources"]
     return result

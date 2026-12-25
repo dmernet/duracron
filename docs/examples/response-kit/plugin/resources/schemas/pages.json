@@ -1,0 +1,16 @@
+{
+  "key": "pages",
+  "table": "demo_pages",
+  "revision": 1,
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer",
+      "primary": true
+    },
+    {
+      "name": "title",
+      "type": "text"
+    }
+  ]
+}

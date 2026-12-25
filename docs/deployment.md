@@ -284,3 +284,5 @@ Restore: stop the container, replace `engine.db` (remove leftover `-wal`/`-shm` 
 | Debug console cannot connect / CORS errors | Start the engine with `ENGINE_CORS_ORIGINS='null'` (file://) or include the page origin; allow Local Network Access if the browser prompts |
 | Database page reports viewer API disabled | Start with `ENGINE_DEBUG_DB_API=true` and restart; endpoints stay read-only and admin-token protected |
 | Log output shows `Logging error` | Legacy placeholder bug fixed in this version; when adding logs always use `logger.info("msg %s", kv({...}))` |
+
+See [Response kit and workflow examples](response_kit_walkthrough.md).

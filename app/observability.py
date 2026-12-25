@@ -6,6 +6,7 @@ the single durable source for polling feeds and SSE replay.
 from __future__ import annotations
 
 import json
+import asyncio
 import threading
 from typing import Any, Optional
 
@@ -23,15 +24,54 @@ LEVELS = {"debug", "info", "warn", "error"}
 TRUNCATED_MARKER = "*** LOG_TRUNCATED ***"
 
 
+class ExecutionLogs:
+    """One bounded buffer per invocation. Concurrent flushes preserve insertion order."""
+    def __init__(self, service, job):
+        self.service = service
+        self.identity = job.execution_id, job.run_id, job.node_id
+        self.pending = []
+        self.lock = threading.Lock()
+        self.writer = threading.Lock()
+        self.stop = asyncio.Event()
+        self.periodic = asyncio.create_task(self._periodic())
+
+    def __call__(self, level, message, redaction=None):
+        message = str(redact_value(message, redaction)) if redaction else str(message)
+        with self.lock:
+            if self.stop.is_set():
+                return
+            self.pending.append((level if level in LEVELS else "info", message, now_ts()))
+            full = len(self.pending) >= 128
+        if full:
+            self.flush()
+
+    def flush(self):
+        with self.writer:
+            with self.lock:
+                batch, self.pending = self.pending, []
+            if batch:
+                self.service.write_batch(*self.identity, batch)
+
+    async def _periodic(self):
+        while not self.stop.is_set():
+            try:
+                await asyncio.wait_for(self.stop.wait(), 0.75)
+            except asyncio.TimeoutError:
+                await asyncio.to_thread(self.flush)
+
+    async def close(self):
+        self.stop.set()
+        await self.periodic
+        if self.pending:
+            await asyncio.to_thread(self.flush)
+
+
 class NodeLogService:
     """Worker-side node log writer with per-execution sequencing and byte caps."""
 
     def __init__(self, db: DatabaseBackend, settings: Any) -> None:
         self.db = db
         self.settings = settings
-        self._lock = threading.Lock()
-        self._bytes_used: dict[str, int] = {}
-        self._truncated: set[str] = set()
 
     def write(self, execution_id: str, run_id: str, node_id: str, level: str, message: str,
               redaction: Optional[set] = None) -> None:
@@ -39,36 +79,51 @@ class NodeLogService:
         if redaction:
             message = redact_value(message, redaction)
             message = str(message)
-        cap = int(self.settings.node_log_max_bytes)
-        with self._lock:
-            used = self._bytes_used.get(execution_id, 0)
-            if execution_id in self._truncated:
-                return  # already truncated: drop all later entries
-            size = len(message.encode("utf-8"))
-            if used + size > cap:
-                self._truncated.add(execution_id)
-                self._flush_one(execution_id, run_id, node_id, "error", TRUNCATED_MARKER)
-                return
-            self._bytes_used[execution_id] = used + size
+        self.write_batch(execution_id, run_id, node_id, [(level, message, now_ts())])
+
+    def write_batch(self, execution_id, run_id, node_id, batch):
         try:
-            self._flush_one(execution_id, run_id, node_id, level, message)
+            self._flush(execution_id, run_id, node_id, batch)
         except Exception:  # noqa: BLE001 - logs are best-effort
             logger.exception("node log write failed for execution %s", execution_id)
 
-    def _flush_one(self, execution_id: str, run_id: str, node_id: str, level: str, message: str) -> None:
+    def _flush(self, execution_id, run_id, node_id, batch):
         with self.db.transaction() as conn:
-            row = conn.execute(
-                text("SELECT COALESCE(MAX(seq), 0) AS m FROM node_logs WHERE execution_id=:eid"),
-                {"eid": execution_id},
-            ).fetchone()
-            seq = int(row._mapping["m"]) + 1
+            params = {"eid": execution_id, "rid": run_id, "marker": TRUNCATED_MARKER}
+            usage = conn.execute(text(
+                "SELECT used, last_seq, truncated FROM log_usage WHERE execution_id=:eid"), params).first()
+            if usage is None:
+                # Historical logs have no marker bit. Conservatively honor legacy markers.
+                usage = conn.execute(text(
+                    "SELECT coalesce(sum(length(CAST(message AS BLOB))),0) AS used,"
+                    " coalesce(max(seq),0) AS last_seq, max(level='error' AND message=:marker) AS truncated"
+                    " FROM node_logs WHERE execution_id=:eid"), params).one()
+            if usage.truncated:
+                return
+            seq, used, truncated = usage.last_seq, usage.used, False
+            rows = []
+            for level, message, created in batch:
+                seq += 1
+                size = len(message.encode("utf-8"))
+                truncated = used + size > self.settings.node_log_max_bytes
+                if truncated:
+                    level, message = "error", TRUNCATED_MARKER
+                rows.append({"rid": run_id, "eid": execution_id, "nid": node_id, "seq": seq,
+                             "level": level, "msg": message, "now": created})
+                if truncated:
+                    break
+                used += size
+            conn.execute(text(
+                "INSERT INTO log_usage(execution_id,run_id,used,last_seq,truncated)"
+                " VALUES(:eid,:rid,:used,:seq,:truncated) ON CONFLICT(execution_id) DO UPDATE SET"
+                " used=excluded.used,last_seq=excluded.last_seq,truncated=excluded.truncated"),
+                {**params, "used": used, "seq": seq, "truncated": truncated})
             conn.execute(
                 text(
                     "INSERT INTO node_logs (run_id, execution_id, node_id, seq, level, message, created_at)"
                     " VALUES (:rid, :eid, :nid, :seq, :level, :msg, :now)"
                 ),
-                {"rid": run_id, "eid": execution_id, "nid": node_id, "seq": seq,
-                 "level": level, "msg": message, "now": now_ts()},
+                rows,
             )
 
     def list_run_logs(self, run_id: str, *, after_id: Optional[int] = None, limit: int = 100,

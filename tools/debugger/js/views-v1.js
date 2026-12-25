@@ -485,13 +485,13 @@ function bundlePreviewHtml(data) {
   if (!data) return '';
   const s = data.summary || {};
   const items = data.items || [];
-  const summary = `<div class="row wrap gap-6">
+  const summary = `${data.target?`<div class="hint-box mono">Target ${esc(data.target)}<br>Plan expires ${esc(new Date(data.expires_at*1000).toISOString())}</div>`:''}<div class="row wrap gap-6">
     ${['create', 'update', 'unchanged', 'conflict', 'orphan'].map(k => `<span class="chip mono">${esc(k)}: ${esc(String(s[k] !== undefined ? s[k] : 0))}</span>`).join('')}
   </div>`;
   if (!items.length) return `${summary}<div class="table-empty mt-8">Declared resources: none; no owned resources found.</div>`;
   const rows = items.map(it => {
     const actionCls = it.action === 'conflict' ? 'error' : (it.action === 'create' || it.action === 'update' ? 'ok' : '');
-    const resource = [it.resource_type, it.resource_id].filter(Boolean).map(esc).join(' | ') + (it.current_revision !== null && it.current_revision !== undefined ? ` (rev ${esc(String(it.current_revision))})` : '');
+    const resource = [it.from_revision===undefined?'':('Revision '+it.from_revision+' to '+it.to_revision),it.counts?JSON.stringify(it.counts):'',it.indexes?.map(i=>i.name).join(', '),it.resource_type, it.resource_id].filter(Boolean).map(esc).join(' | ') + (it.current_revision !== null && it.current_revision !== undefined ? ` (rev ${esc(String(it.current_revision))})` : '');
     const details = it.details ? `<div class="small">${it.details.map(d => esc(JSON.stringify(d))).join('<br>')}</div>` : '';
     return `<tr>
       <td><span class="chip">${esc(it.kind)}</span></td>
@@ -515,6 +515,7 @@ function openBundleModal(pluginRow) {
     size: 'lg',
     body: `
       <div class="row wrap gap-8" style="align-items:center">
+        <div id="resourceSelection" class="row wrap gap-6"></div>
         <label class="check-label"><input type="checkbox" id="bundlePrune"> prune (remove unmodified owned orphans; protected orphans are skipped)</label>
         <span class="spacer"></span>
         <button class="btn" id="bundlePreviewBtn" type="button">${icon('refresh', 14)} Preview</button>
@@ -528,6 +529,11 @@ function openBundleModal(pluginRow) {
       const msgEl = $('#bundleMsg', body);
       const declaredEl = $('#bundleDeclared', body);
       const previewEl = $('#bundlePreview', body);
+      const selections=$('#resourceSelection',body);
+      let ticket=0;
+      const options=()=>({prune:pruneCb.checked,...(selections.children.length?{include:Object.fromEntries($$('input',selections).map(c=>[c.value,c.checked]))}:{})});
+      const invalidate=()=>{ticket++;lastPreview=null;applyBtn.disabled=true;previewEl.textContent='Selection changed. Preview again.';};
+      selections.onchange=invalidate;
       const pruneCb = $('#bundlePrune', body);
       const previewBtn = $('#bundlePreviewBtn', body);
       const applyBtn = $('#bundleApplyBtn', body);
@@ -540,16 +546,21 @@ function openBundleModal(pluginRow) {
         }
         const data = d.data || {};
         const declared = data.declared || {};
+        if(['schemas','seeds','samples','migrations'].some(k=>declared[k])){
+          selections.innerHTML=['schemas','seeds','samples','tasks','routes','schedules'].map(k=>`<label class="check-label"><input type="checkbox" value="${k}" ${k==='samples'?'':'checked'}> ${k}</label>`).join('');
+        }
         const counts = data.counts || {};
         declaredEl.innerHTML = `<div class="section-title">Declared resources (tasks: ${esc(String(counts.tasks || 0))}, routes: ${esc(String(counts.routes || 0))}, schedules: ${esc(String(counts.schedules || 0))}, total: ${esc(String(counts.total || 0))})</div>
           ${jsonBlock(declared)}`;
       }
 
       async function doPreview() {
+        const seq=++ticket;
+        lastPreview=null;applyBtn.disabled=true;
         msgEl.innerHTML = '';
         previewBtn.disabled = true;
         previewBtn.innerHTML = '<span class="spinner"></span> Previewing...';
-        const res = await api('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/versions/${encodeURIComponent(version)}/resources/preview`, { body: { prune: pruneCb.checked } });
+        const res = await api('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/versions/${encodeURIComponent(version)}/resources/preview`, { body: options() });
         previewBtn.disabled = false;
         previewBtn.innerHTML = `${icon('refresh', 14)} Preview`;
         if (!res.ok) {
@@ -559,6 +570,7 @@ function openBundleModal(pluginRow) {
           msgEl.innerHTML = errorBoxHtml(errorOf(res), 'Preview failed');
           return;
         }
+        if(seq!==ticket)return;
         lastPreview = res.data || {};
         previewEl.innerHTML = bundlePreviewHtml(lastPreview);
         const conflicts = Number((lastPreview.summary || {}).conflict || 0);
@@ -570,6 +582,7 @@ function openBundleModal(pluginRow) {
       pruneCb.addEventListener('change', doPreview);
       applyBtn.addEventListener('click', async () => {
         if (!lastPreview) return;
+        const reviewed=lastPreview;
         const s = lastPreview.summary || {};
         const ok = await confirmModal({
           title: 'Apply Bundle Import',
@@ -578,11 +591,11 @@ function openBundleModal(pluginRow) {
           danger: false,
           detailHtml: `<div class="hint-box">create: ${esc(String(s.create || 0))} | update: ${esc(String(s.update || 0))} | unchanged: ${esc(String(s.unchanged || 0))} | conflict: ${esc(String(s.conflict || 0))} | orphan: ${esc(String(s.orphan || 0))}${pruneCb.checked ? ' | prune enabled' : ''}</div>`
         });
-        if (!ok) return;
+        if (!ok||reviewed!==lastPreview) return;
         msgEl.innerHTML = '';
         applyBtn.disabled = true;
         applyBtn.innerHTML = '<span class="spinner"></span> Applying...';
-        const res = await api('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/versions/${encodeURIComponent(version)}/resources/apply`, { body: { prune: pruneCb.checked } });
+        const res = await api('POST', `/api/v1/plugins/${encodeURIComponent(pluginId)}/versions/${encodeURIComponent(version)}/resources/apply`, { body: {...options(),plan_id:reviewed.plan_id} });
         applyBtn.innerHTML = 'Apply Import';
         if (!res.ok) {
           applyBtn.disabled = !lastPreview || Number((lastPreview.summary || {}).conflict || 0) > 0;
@@ -599,8 +612,7 @@ function openBundleModal(pluginRow) {
         viewBundles($('#view'), true);
       });
 
-      loadDeclared();
-      doPreview();
+      loadDeclared().then(() => doPreview());
     }
   });
 }

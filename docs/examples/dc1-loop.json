@@ -1,0 +1,27 @@
+{
+  "task_id":"dc1_loop","name":"Bounded counter","version":"1.0.0",
+  "entry_node_id":"start","trigger_types":["api"],
+  "settings":{"expression_language":"dc1","expression_timezone":"Asia/Shanghai"},
+  "nodes":[
+    {"node_type":"start","node_id":"start","config":{}},
+    {"node_type":"loop","node_id":"repeat","config":{
+      "mode":"while","condition":"${loop.state.remaining > 0}",
+      "initial_state":{"remaining":"${input.count}","total":0},
+      "update_state":{"remaining":"${loop.state.remaining - 1}","total":"${loop.state.total + loop.state.remaining}"},
+      "collect":false,"max_iterations":10
+    }},
+    {"node_id":"step","node_type":"condition.if","config":{"expression":"${loop.state.remaining === 1}"}},
+    {"node_id":"end","node_type":"end","config":{"output_mapping":{
+       "result":{"$ref":"nodes.repeat.output"},
+       "from":"${now().startOf('month').add(-1,'month').format('YYYY-MM-DD')}",
+       "through":"${now().add(-1,'day').format('YYYY-MM-DD')}"
+    }}}
+  ],
+  "edges":[
+    {"source":"start","target":"repeat"},
+    {"source":"repeat","source_port":"body","target":"step"},
+    {"source":"step","source_port":"true","target":"repeat","target_port":"continue"},
+    {"source":"step","source_port":"false","target":"repeat","target_port":"body_return"},
+    {"source":"repeat","source_port":"done","target":"end"}
+  ]
+}

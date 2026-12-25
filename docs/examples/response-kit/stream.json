@@ -1,0 +1,57 @@
+{
+  "task_id": "demo_stream",
+  "name": "demo_stream",
+  "version": "1.0.0",
+  "entry_node_id": "start",
+  "trigger_types": [
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 120
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "config": {
+        "body_mode": "stream",
+        "headers": {
+          "Content-Type": "text/plain; charset=utf-8"
+        }
+      }
+    },
+    {
+      "node_id": "generate",
+      "node_type": "method",
+      "config": {
+        "method_id": "demo.generate",
+        "method_version": "1.0.0",
+        "inputs": {}
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "respond"
+    },
+    {
+      "source": "respond",
+      "target": "generate"
+    },
+    {
+      "source": "generate",
+      "target": "end"
+    }
+  ]
+}

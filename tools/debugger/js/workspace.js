@@ -239,6 +239,7 @@ function openTab(kind,identity=[],options={}){
   return tab;
 }
 function disposeTab(t){
+  t.live?.dispose();
   clearTimeout(t.autosave);clearTimeout(t.validation);
   for(const resolve of t.deliver||[])resolve();
   t.deliver=[];t.node=null;
@@ -321,7 +322,8 @@ function resolveDirty(tabs){
 }
 function closeTab(id){
   const t=wb.tabs.find(t=>t.id===id);
-  if(t?.writing){toast('Wait for this change to finish','warn');return;}
+  if(t?.live?.reading)t.live.dispose();
+  if(t?.writing&&!t?.live?.reading){toast('Wait for this change to finish','warn');return;}
   if(!t||!resolveDirty([t]))return;
   disposeTab(t);
   wb.closed={kind:t.kind,identity:t.identity,label:t.label};

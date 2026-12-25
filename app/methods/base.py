@@ -81,6 +81,11 @@ class MethodContext:
     _started_at: float = field(default_factory=time.time)
 
     # Host API hooks injected by the engine (documents 06/07/08).
+    open_artifact_reader: Any = None
+    stage_artifact: Any = None
+    stream: Any = None
+    assets: Any = None
+    asset_settings: Any = None
     secret_resolver: Optional[Callable[[str], tuple[str, int]]] = None
     artifact_reader: Optional[Callable[[str], bytes]] = None
     artifact_storer: Optional[Callable[..., dict]] = None

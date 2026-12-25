@@ -15,6 +15,8 @@ import time
 import uuid
 from typing import Any, Optional
 
+from sqlalchemy.exc import DBAPIError
+
 from app.core.config import Settings
 from app.core.errors import (
     FROZEN_PROVIDER_UNAVAILABLE,
@@ -137,7 +139,7 @@ class WorkerPool:
             if now_mono - _queue_paused_cache["at"] > 0.25:
                 from app.runtime import QUEUE_PAUSED, get_flag
                 try:
-                    _queue_paused_cache["value"] = get_flag(self.backend.db, QUEUE_PAUSED)
+                    _queue_paused_cache["value"] = await asyncio.to_thread(get_flag, self.backend.db, QUEUE_PAUSED)
                 except Exception:  # noqa: BLE001
                     _queue_paused_cache["value"] = False
                 _queue_paused_cache["at"] = now_mono
@@ -168,6 +170,16 @@ class WorkerPool:
                 self.active_jobs -= 1
 
     # ------------------------------------------------------------------
+    async def _commit(self, fn, job, *args):
+        """Retry only fenced persistence. The provider result is already available."""
+        for attempt in range(3):
+            try:
+                return await asyncio.to_thread(fn, job, *args)
+            except DBAPIError:
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(0.05 * (attempt + 1))
+
     async def _process_job(self, worker_id: str, job: ClaimedJob) -> None:
         cancel_event = threading.Event()
         lease_lost = asyncio.Event()
@@ -178,7 +190,7 @@ class WorkerPool:
                 if lease_lost.is_set():
                     return
                 try:
-                    outcome = await asyncio.to_thread(
+                    outcome = await self._commit(
                         self.backend.commit_leaf_success, job, worker_id, job.lease_version, job.input
                     )
                 except EngineError as exc:
@@ -263,12 +275,8 @@ class WorkerPool:
         """Bind execution identity + redaction to the node log writer."""
         if self.log_service is None:
             return None
-        log_service = self.log_service
-
-        def _sink(level, message, redaction=None):
-            log_service.write(job.execution_id, job.run_id, job.node_id, level, message, redaction=redaction)
-
-        return _sink
+        from app.observability import ExecutionLogs
+        return ExecutionLogs(self.log_service, job)
 
     def _build_failure(self, job: ClaimedJob, meta: dict, *, status: str, error: dict,
                        allow_retry: bool = True) -> FailureInfo:
@@ -372,6 +380,9 @@ class WorkerPool:
         elif idempotency == "client_key":
             idem_key = job.run.get("idempotency_key") or ""
 
+        from app.artifacts import AttemptArtifacts
+        handles = AttemptArtifacts(self.artifact_service, job.run_id, job.node_id,
+                                    lambda: cancel_event.is_set() or lease_lost.is_set())
         ctx = MethodContext(
             run_id=job.run_id,
             node_id=job.node_id,
@@ -388,7 +399,16 @@ class WorkerPool:
             artifact_reader=(self.artifact_service.read if self.artifact_service is not None else None),
             artifact_storer=self._make_artifact_storer(job),
             node_log_sink=self._make_log_sink(job),
+            asset_settings=self.settings,
+            open_artifact_reader=handles.reader,
+            stage_artifact=handles.stage,
         )
+        if job.run.get("response_body_mode") in ("stream","sse"):
+            from app.streams import Writer
+            from types import SimpleNamespace
+            writer = Writer(self.backend.streams, job, cancel_event, ctx.redaction)
+            ctx.stream = SimpleNamespace(mode=writer.mode, write=writer.write,
+                                         emit=writer.emit, is_cancelled=writer.is_cancelled)
         ctx.redaction.update(redaction)
         ctx.secret_refs.extend(secret_refs)
 
@@ -399,7 +419,15 @@ class WorkerPool:
 
         started = time.time()
         try:
-            raw = await asyncio.wait_for(_call(), timeout=timeout)
+            try:
+                raw = await asyncio.wait_for(_call(), timeout=timeout)
+            finally:
+                if ctx.stream:
+                    writer.closed = True
+                handles.close()
+                if ctx.node_log_sink:
+                    await ctx.node_log_sink.close()
+                job.secret_refs = tuple(sorted({(ref["name"], ref["revision"]) for ref in ctx.secret_refs}))
             result = raw if resolved.provider_type == "plugin" else normalize_method_output(raw)
         except asyncio.TimeoutError:
             cancel_event.set()
@@ -470,7 +498,7 @@ class WorkerPool:
                 return
             output = redact_value(output, ctx.redaction)
             try:
-                outcome = await asyncio.to_thread(
+                outcome = await self._commit(
                     self.backend.commit_leaf_success, job, worker_id, job.lease_version, output
                 )
             except EngineError as exc:
@@ -479,8 +507,6 @@ class WorkerPool:
                     job.job_id, exc.code, exc.message,
                 )
                 return
-            if ctx.secret_refs:
-                await asyncio.to_thread(self.backend.record_secret_refs, job.execution_id, ctx.secret_refs)
             self._log_outcome(worker_id, job, outcome, elapsed_ms=elapsed_ms)
             return
 
@@ -495,11 +521,14 @@ class WorkerPool:
         error.setdefault("message", f"Method returned {result.status}")
         error.setdefault("details", [])
         error = redact_value(error, ctx.redaction)
+        if job.node_config.get("method_id") in ("core.python_eval", "core.python_exec", "core.shell_exec"):
+            if error["code"] == "SCRIPT_UNAVAILABLE":
+                meta = {**meta, "side_effect": False}
+            elif error["code"] == "SCRIPT_TIMEOUT":
+                result.status = "timeout"
         failure = self._build_failure(job, meta, status=result.status, error=error,
                                       allow_retry=error["code"] != METHOD_OUTPUT_INVALID)
         await self._commit_failure(worker_id, job, lease_lost, failure, elapsed_ms=elapsed_ms)
-        if ctx.secret_refs:
-            await asyncio.to_thread(self.backend.record_secret_refs, job.execution_id, ctx.secret_refs)
 
     async def _commit_failure(self, worker_id: str, job: ClaimedJob, lease_lost: asyncio.Event,
                               failure: FailureInfo, *, elapsed_ms: Optional[int] = None) -> None:
@@ -507,7 +536,7 @@ class WorkerPool:
             logger.warning("discarding failure of job %s because its lease was lost", job.job_id)
             return
         try:
-            outcome = await asyncio.to_thread(
+            outcome = await self._commit(
                 self.backend.commit_leaf_failure, job, worker_id, job.lease_version, failure
             )
         except EngineError as exc:
@@ -522,7 +551,7 @@ class WorkerPool:
         if lease_lost.is_set():
             return
         try:
-            outcome = await asyncio.to_thread(
+            outcome = await self._commit(
                 self.backend.commit_leaf_wait, job, worker_id, job.lease_version,
                 suspension.wait_kind, suspension.wait_signal_name, suspension.wait_deadline_at,
                 suspension.event_data,
@@ -537,7 +566,7 @@ class WorkerPool:
         if lease_lost.is_set():
             return
         try:
-            outcome = await asyncio.to_thread(
+            outcome = await self._commit(
                 self.backend.interrupt_execution, job, worker_id, job.lease_version, error_obj
             )
         except EngineError as exc:
@@ -551,7 +580,7 @@ class WorkerPool:
                      *, elapsed_ms: Optional[int] = None) -> None:
         if outcome.status == "lease_lost" or (outcome.error and outcome.error.get("code") == JOB_LEASE_LOST):
             logger.warning(
-                "late commit rejected for job %s", job.job_id,
+                "late commit rejected for job %s %s", job.job_id,
                 kv({"worker_id": worker_id, "run_id": job.run_id, "node_id": job.node_id,
                     "reason": outcome.detail}),
             )

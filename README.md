@@ -185,3 +185,5 @@ Coverage includes API contracts and authentication, Task draft/publish validatio
 - Plugins are trusted in-process Python code with no sandbox; `pip install` is not executed at runtime, so packages in a plugin's `requirements.txt` must be preinstalled in the image/environment (missing packages mark the plugin `failed`).
 - `core.http_request` has no built-in retry (`retry_policy.max_attempts=1`); configure node-level `retry` when retries are needed.
 - Configure webhook authentication, IP allowlists and rate limits per route. Restrict management endpoints to trusted networks.
+
+See [Response kit and workflow examples](docs/response_kit_walkthrough.md).

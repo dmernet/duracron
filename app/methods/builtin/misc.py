@@ -133,10 +133,16 @@ class DbQueryMethod(BaseMethod):
     idempotency = "none"
     side_effect = False
 
-    def __init__(self, business: BusinessDataAccess) -> None:
+    def __init__(self, business: BusinessDataAccess, settings=None) -> None:
+        self._settings = settings
         self._business = business
 
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
+        bounded = getattr(self._business, "query_bounded", None)
+        if bounded and self._settings:
+            import asyncio
+            return await asyncio.to_thread(bounded, inputs["sql"], inputs.get("params"),
+                                           self._settings.max_inline_output_bytes, context.raise_if_cancelled)
         return self._business.query(inputs["sql"], inputs.get("params"))
 
 
@@ -167,3 +173,19 @@ class DbExecuteMethod(BaseMethod):
 
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
         return self._business.execute(inputs["sql"], inputs.get("params"))
+
+
+class FieldMapping(JsonTransformMethod):
+    version = "1.1.0"
+    name = "Map fields"
+    description = "Map one object or a batch using ordered path candidates"
+    input_schema = {"type":"object","required":["data","field_mapping"],"additionalProperties":False,
+                    "properties":{"data":{},"field_mapping":{"type":"object"}}}
+
+    async def execute(self,context,inputs):
+        from app.functions.builtin import map_fields
+        from app.methods.base import MethodBusinessError
+        try:
+            return {"value":map_fields(inputs["data"],inputs["field_mapping"])}
+        except EngineError as exc:
+            raise MethodBusinessError(exc.code,exc.message,exc.details) from exc

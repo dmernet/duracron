@@ -49,7 +49,7 @@ List endpoints accept `page` (default 1, minimum 1) and `page_size` (default 20,
 | Method | Path | Description |
 | --- | --- | --- |
 | GET | `/healthz` | Process liveness: `{"status":"ok","service":"duracron"}` |
-| GET | `/readyz` | Readiness checks (database, plugin directory, worker pool, started); when not ready returns 503 `UNAVAILABLE` with per-check details |
+| GET | `/readyz` | Readiness checks (database, plugin directory, worker pool, started); also returns `maintenance` per-task state (`running`, `failures`, `last_success_at`, `last_failure_at`, `last_duration_ms`, `last_error_type`) plus `oldest_due_age_seconds` and `active_claims` without payloads; when not ready returns 503 `UNAVAILABLE` with per-check details |
 
 ### 2.2 Tasks
 
@@ -299,3 +299,26 @@ curl -s -X POST 'http://127.0.0.1:8000/plugins/inventory/versions/1.0.0/enable'
 # Inspect schedules (firing is handled by the background scheduler loop)
 curl -s http://127.0.0.1:8000/schedules
 ```
+
+See [Response kit and workflow examples](response_kit_walkthrough.md).
+
+## Document 21 additions
+
+Management endpoints require the configured admin bearer token. GET /api/v1/functions accepts page and page_size. GET /api/v1/functions/{function_id}/versions/{version} returns a public descriptor. POST /api/v1/functions/preview evaluates a built-in expression with supplied sample input. It has no Run context or plugin execution. Provide an ISO instant with an offset and an IANA zone. The example returns data.value equal to 2024-02-01.
+
+```json
+{"expression":"${now().startOf('month').add(-1,'month').format('YYYY-MM-DD')}","input":{},"instant":"2024-03-01T00:00:00+08:00","timezone":"Asia/Shanghai"}
+```
+
+| Failure | Handling |
+| --- | --- |
+| FUNCTION_NOT_FOUND, FUNCTION_AMBIGUOUS | Use a qualified call and pin an available version. |
+| FUNCTION_ARGUMENT_INVALID | Check the argument count against the descriptor. |
+| EXPRESSION_LIMIT_EXCEEDED | Reduce input or split processing across bounded iterations. |
+| LOOP_LIMIT_EXCEEDED | Check the continuation predicate and progress before retrying. |
+| BUNDLE_PLAN_STALE | Preview the current package and target again. |
+| RECOVERY_REQUIRED | Inspect the recorded operation and retry finalization using its ID. |
+| STREAM_CURSOR_AHEAD | Resume from the last processed event on this stream. |
+| STREAM_EXPIRED | Replay data is no longer available. |
+
+GET /api/v1/functions/{function_id}/versions/{version}/usages lists published dependency records, including deprecated Task versions. GET /tasks/{task_id}/versions/{version}/export?include_functions=true returns the original definition, definition_hash and a functions map keyed by qualified ID. The default export remains the original Task JSON. When importing a portable copy, set settings.function_versions from each map entry's version and verify provider identities before publication. Keep the original hash for provenance.

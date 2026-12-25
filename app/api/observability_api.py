@@ -126,7 +126,11 @@ async def run_events_stream(run_id: str, request: Request) -> Any:
                 for item in final["items"]:
                     yield f"id: {item['id']}\nevent: {item['event_type']}\ndata: {json.dumps(item)}\n\n"
                     last_sent = item["id"]
+                if final["items"]:
+                    continue
                 return
+            if len(data["items"]) == 500:
+                continue
             if time.time() - last_activity >= keepalive:
                 yield ": keepalive\n\n"
                 last_activity = time.time()
@@ -169,7 +173,11 @@ async def run_logs_stream(run_id: str, request: Request) -> Any:
                 for item in final["items"]:
                     yield f"id: {item['id']}\nevent: log\ndata: {json.dumps(item)}\n\n"
                     last_sent = item["id"]
+                if final["items"]:
+                    continue
                 return
+            if len(data["items"]) == 500:
+                continue
             if time.time() - last_activity >= keepalive:
                 yield ": keepalive\n\n"
                 last_activity = time.time()
@@ -184,14 +192,14 @@ def _latest_event_id(engine: Any, run_id: str) -> Optional[int]:
         row = conn.execute(
             text("SELECT MAX(id) AS m FROM execution_events WHERE run_id=:rid"), {"rid": run_id}
         ).fetchone()
-    return row._mapping["m"]
+    return row._mapping["m"] or 0
 
 
 def _latest_log_id(engine: Any, run_id: str) -> Optional[int]:
     with engine.db.read() as conn:
         from sqlalchemy import text
         row = conn.execute(text("SELECT MAX(id) AS m FROM node_logs WHERE run_id=:rid"), {"rid": run_id}).fetchone()
-    return row._mapping["m"]
+    return row._mapping["m"] or 0
 
 
 def _replay_events(engine: Any, run_id: str, after_id: Optional[int]) -> dict:

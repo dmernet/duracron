@@ -6,6 +6,8 @@ import hmac
 import json
 import random
 import threading
+import httpx
+import unicodedata
 import uuid
 from typing import Any, Optional
 
@@ -44,6 +46,7 @@ class NotificationService:
         self.settings = settings
         self.secret_service = secret_service
         self._claim_lock = threading.Lock()
+        self.stopping = threading.Event()
 
     # ------------------------------------------------------------------
     # subscription CRUD
@@ -64,7 +67,7 @@ class NotificationService:
         if not isinstance(url, str) or not url.startswith(("http://", "https://")) or len(url) > 2048 or "#" in url:
             errors.append({"field": "url", "code": "INVALID", "message": "url must be an absolute http/https URL"})
         event_types = merged.get("event_types")
-        if not isinstance(event_types, list) or not event_types or len(set(event_types)) != len(event_types):
+        if not isinstance(event_types, list) or not event_types or any(not isinstance(t, str) for t in event_types) or len(set(event_types)) != len(event_types):
             errors.append({"field": "event_types", "code": "INVALID", "message": "event_types must be a non-empty unique array"})
         elif any(t not in EVENT_TYPES for t in event_types):
             errors.append({"field": "event_types", "code": "INVALID",
@@ -133,7 +136,9 @@ class NotificationService:
         with self.db.transaction() as conn:
             row = conn.execute(text("SELECT * FROM event_subscriptions WHERE subscription_id=:sid"),
                                {"sid": sid}).fetchone()
-            if if_match is not None and if_match != row._mapping["revision"]:
+            if row is None:
+                raise EngineError(SUBSCRIPTION_NOT_FOUND, "Subscription no longer exists")
+            if existing["revision"] != row._mapping["revision"] or (if_match is not None and if_match != row._mapping["revision"]):
                 raise EngineError("REVISION_CONFLICT", "If-Match revision does not match",
                                   details={"resource_type": "event_subscription", "resource_id": sid})
             was_enabled = bool(int(row._mapping["enabled"] or 0))
@@ -202,17 +207,15 @@ class NotificationService:
             payload = dict(payload_data)
             payload["delivery_id"] = delivery_id
             body = canonical_json(payload)
-            try:
-                conn.execute(
-                    text(
-                        "INSERT INTO notification_deliveries (delivery_id, subscription_id, event_id, payload_json,"
-                        " status, attempts, available_at, created_at) VALUES (:did, :sid, :eid, :p, 'pending', 0, :av, :now)"
-                    ),
-                    {"did": delivery_id, "sid": sm["subscription_id"], "eid": event_id,
-                     "p": body, "av": now, "now": now},
-                )
-            except Exception:  # noqa: BLE001 - unique constraint on (subscription_id, event_id)
-                pass
+            conn.execute(
+                text(
+                    "INSERT INTO notification_deliveries (delivery_id, subscription_id, event_id, payload_json,"
+                    " status, attempts, available_at, created_at) VALUES (:did, :sid, :eid, :p, 'pending', 0, :av, :now) ON CONFLICT(subscription_id,event_id) DO NOTHING"
+                ),
+                {"did": delivery_id, "sid": sm["subscription_id"], "eid": event_id,
+                 "p": body, "av": now, "now": now},
+            )
+
 
     # ------------------------------------------------------------------
     # delivery worker
@@ -220,96 +223,96 @@ class NotificationService:
     def deliver_due(self, http_post: Any = None) -> int:
         """Claim and deliver due rows. Returns the number delivered."""
         with self._claim_lock:
-            now = now_ts()
-            with self.db.transaction() as conn:
-                rows = conn.execute(
-                    text("SELECT * FROM notification_deliveries WHERE status IN ('pending','failed')"
-                         " AND available_at <= :now ORDER BY id ASC LIMIT 20"),
-                    {"now": now},
-                ).fetchall()
-                claims = []
-                for r in rows:
-                    m = dict(r._mapping)
-                    conn.execute(
-                        text("UPDATE notification_deliveries SET attempts = attempts + 1,"
-                             " available_at = :av WHERE delivery_id = :did"),
-                        {"av": now + int(self.settings.notification_claim_seconds), "did": m["delivery_id"]},
-                    )
-                    claims.append(m)
             delivered = 0
-            for m in claims:
+            for _ in range(20):
+                if self.stopping.is_set():
+                    break
+                with self.db.transaction() as conn:
+                    now = now_ts()
+                    row = conn.execute(text(
+                        "SELECT * FROM notification_deliveries WHERE status IN ('pending','failed')"
+                        " AND available_at <= :now ORDER BY id LIMIT 1"), {"now": now}).first()
+                    if row is None:
+                        break
+                    m = dict(row._mapping)
+                    if m["attempts"] >= self.settings.notification_max_attempts:
+                        conn.execute(text("UPDATE notification_deliveries SET status='dead'"
+                                          " WHERE delivery_id=:delivery_id"), m)
+                        continue
+                    m["attempts"] += 1
+                    m["available_at"] = now + self.settings.notification_claim_seconds
+                    conn.execute(text("UPDATE notification_deliveries SET attempts=:attempts,"
+                                      " available_at=:available_at WHERE delivery_id=:delivery_id"), m)
                 try:
-                    self._deliver_one(m, http_post)
-                    delivered += 1
-                except Exception:  # noqa: BLE001
+                    delivered += self._deliver_one(m, http_post)
+                except Exception:
                     logger.exception("delivery attempt failed for %s", m["delivery_id"])
             return delivered
 
-    def _deliver_one(self, m: dict, http_post: Any = None) -> None:
-        now = now_ts()
-        sid = m["subscription_id"]
-        sub = self.get_subscription(sid)
-        if not sub["enabled"]:
-            self._finish(m["delivery_id"], "dead", None, "SUBSCRIPTION_DISABLED", None)
-            return
+    def _deliver_one(self, m: dict, http_post: Any = None) -> int:
+        with self.db.read() as conn:
+            row = conn.execute(text(
+                "SELECT s.* FROM event_subscriptions s JOIN notification_deliveries d"
+                " ON s.subscription_id=d.subscription_id WHERE d.delivery_id=:delivery_id"
+                " AND s.enabled=1 AND d.status IN ('pending','failed') AND d.attempts=:attempts"
+                " AND d.available_at=:available_at AND d.available_at>:now"),
+                {**m, "now": now_ts()}).first()
+            if row is None:
+                return 0
+            sub = _subscription_from_row(dict(row._mapping))
         if sub["secret_name"]:
             try:
                 secret = self.secret_service.get_value(sub["secret_name"])
             except EngineError:
-                self._finish(m["delivery_id"], None, None, "SECRET_NOT_FOUND", None)
-                return
+                return self._complete(m, None, "SECRET_NOT_FOUND")
             signature = "sha256=" + hmac.new(secret.encode("utf-8"),
                                              m["payload_json"].encode("utf-8"), hashlib.sha256).hexdigest()
             headers = {"Content-Type": "application/json", "X-DuraCron-Signature": signature}
         else:
             headers = {"Content-Type": "application/json"}
+        with self.db.read() as conn:
+            if not conn.scalar(text(
+                "SELECT 1 FROM notification_deliveries d JOIN event_subscriptions s"
+                " ON s.subscription_id=d.subscription_id WHERE d.delivery_id=:delivery_id"
+                " AND d.attempts=:attempts AND d.status IN ('pending','failed') AND d.available_at>:now"
+                " AND s.enabled=1 AND s.revision=:revision"),
+                {**m, "revision": sub["revision"], "now": now_ts()}):
+                return 0
         try:
             if http_post is not None:
                 status_code, body_text = http_post(sub["url"], m["payload_json"].encode("utf-8"), headers)
             else:
-                import httpx
                 resp = httpx.post(sub["url"], content=m["payload_json"].encode("utf-8"), headers=headers,
                                   timeout=float(self.settings.notification_timeout_seconds),
                                   follow_redirects=False)
-                status_code, body_text = resp.status_code, resp.text
+                status_code, body_text = resp.status_code, resp.content.decode("utf-8", errors="replace")
         except Exception as exc:  # noqa: BLE001
-            self._handle_failure(m, f"{type(exc).__name__}: {str(exc)[:200]}", None)
-            return
-        if 200 <= status_code < 300:
-            self._finish(m["delivery_id"], "delivered", status_code, None, now)
-        else:
-            self._handle_failure(m, f"HTTP {status_code}: {body_text[:512]}", status_code)
+            error = ("timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                     else f"{type(exc).__name__}: notification transport failed")
+            return self._complete(m, None, error)
+        body = "".join(" " if unicodedata.category(c) == "Cc" else c for c in body_text[:1024])
+        error = None if 200 <= status_code < 300 else f"HTTP {status_code}: {body}"[:1024]
+        return self._complete(m, status_code, error)
 
-    def _handle_failure(self, m: dict, error: str, status_code: Optional[int]) -> None:
-        attempts = int(m.get("attempts") or 0)
-        if attempts < int(self.settings.notification_max_attempts):
-            backoff = min(300, 5 * (2 ** (attempts - 1))) * random.uniform(0.7, 1.3)
-            with self.db.transaction() as conn:
-                conn.execute(
-                    text("UPDATE notification_deliveries SET status='failed', available_at=:av,"
-                         " last_error=:err, last_status_code=:sc WHERE delivery_id=:did"),
-                    {"av": now_ts() + backoff, "err": error[:1024], "sc": status_code, "did": m["delivery_id"]},
-                )
+    def _complete(self, m: dict, code: Optional[int], error: Optional[str]) -> int:
+        now = now_ts()
+        due = now
+        if error is None:
+            status = "delivered"
+        elif m["attempts"] >= self.settings.notification_max_attempts:
+            status = "dead"
         else:
-            self._finish(m["delivery_id"], "dead", status_code, error[:1024], None)
-
-    def _finish(self, delivery_id: str, status: Optional[str], status_code: Optional[int],
-                error: Optional[str], delivered_at: Optional[float]) -> None:
-        sets = []
-        params: dict[str, Any] = {"did": delivery_id}
-        if status:
-            sets.append("status = :status")
-            params["status"] = status
-        sets.append("last_status_code = :sc")
-        params["sc"] = status_code
-        if error is not None:
-            sets.append("last_error = :err")
-            params["err"] = error[:1024]
-        if delivered_at is not None:
-            sets.append("delivered_at = :da")
-            params["da"] = delivered_at
+            status = "failed"
+            due += min(300, 5 * 2 ** (m["attempts"] - 1)) * random.uniform(0.7, 1.3)
         with self.db.transaction() as conn:
-            conn.execute(text(f"UPDATE notification_deliveries SET {', '.join(sets)} WHERE delivery_id = :did"), params)
+            result = conn.execute(text(
+                "UPDATE notification_deliveries SET status=:outcome, available_at=:due,"
+                " last_error=:error, last_status_code=:code, delivered_at=:finished"
+                " WHERE delivery_id=:delivery_id AND attempts=:attempts AND available_at=:available_at"
+                " AND status IN ('pending','failed')"),
+                {**m, "outcome": status, "due": due, "error": error, "code": code,
+                 "finished": now if error is None else None})
+            return int(error is None and result.rowcount == 1)
 
     def list_deliveries(self, sid: str, *, status: Optional[str] = None,
                         after_id: Optional[int] = None, limit: int = 50) -> dict:

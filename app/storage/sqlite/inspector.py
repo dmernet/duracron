@@ -54,6 +54,8 @@ def _connect_ro(path: str, *, authorizer: bool = False) -> sqlite3.Connection:
 
 
 def _authorizer(action: int, arg1: Any, arg2: Any, db_name: Any, trigger: Any) -> int:
+    if (arg1 or "").lower() in ("stream_sessions","stream_events","dc_bundle_receipts","bundle_plans","bundle_operations"):
+        return sqlite3.SQLITE_DENY
     if action in _READONLY_ACTIONS:
         return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
@@ -122,6 +124,8 @@ def list_tables(settings: Any, db: str) -> dict:
         tables = []
         for r in rows:
             name = r["name"]
+            if name.lower() in ("stream_sessions","stream_events","dc_bundle_receipts","bundle_plans","bundle_operations"):
+                continue
             try:
                 count = conn.execute(f"SELECT COUNT(*) FROM {_quote_ident(name)}").fetchone()[0]
             except sqlite3.Error:
@@ -135,6 +139,8 @@ def list_tables(settings: Any, db: str) -> dict:
 
 
 def get_table(settings: Any, db: str, table: str, page: int, page_size: int) -> dict:
+    if table.lower() in ("stream_sessions","stream_events","dc_bundle_receipts","bundle_plans","bundle_operations"):
+        raise EngineError(DEBUG_DB_NOT_FOUND, "Unavailable table")
     path = _db_path(settings, db)
     p = Path(path)
     if not p.exists():

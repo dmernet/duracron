@@ -68,6 +68,27 @@ const TASK_TPL_WEBHOOK = {
   ]
 };
 
+const responseSamples = {
+  text:{body_mode:'text',body:'Hello world'},
+  binary:{body_mode:'binary',encoding:'base64',body:'AP8='},
+  empty:{body_mode:'empty',status_code:204},
+  redirect:{body_mode:'redirect',location:'/accounts'},
+  sse:{body_mode:'sse',stream_options:{heartbeat_seconds:15,idle_seconds:60,max_seconds:120}},
+  stream:{body_mode:'stream',headers:{'Content-Type':'text/plain; charset=utf-8'}}
+};
+function responseTask(mode){
+  const task=structuredClone(TASK_TPL_WEBHOOK);
+  task.name='Webhook '+mode;
+  task.description='Return '+mode+' from a Webhook';
+  task.task_id='my_'+mode+'_task';
+  task.nodes[2].config=structuredClone(responseSamples[mode]);
+  task.nodes[2].name='Respond '+mode;
+  if(['stream','sse'].includes(mode)){
+    task.nodes.splice(3,0,{node_id:'produce',node_type:'method',config:{method_id:'demo.generate',method_version:'1.0.0',inputs:{}}});
+    task.edges.splice(2,1,{source:'respond',target:'produce'},{source:'produce',target:'end'});
+  }
+  return task;
+}
 function sampleFromSchema(schema, depth = 0) {
   if (!schema || typeof schema !== 'object') return {};
   if (depth > 6) return null;
@@ -211,10 +232,11 @@ function viewTasks(root) {
     <div class="page-head">
       <div>
         <h1 class="page-title">Tasks</h1>
-        <p class="page-sub">Task version states: <code>draft</code> (editable, validatable, publishable, deletable) -&gt; <code>published</code> (immutable, runnable) -&gt; <code>deprecated</code> (retired). Click <strong>Edit</strong> on a published or deprecated version to edit a copy saved as the next draft version; <strong>View</strong> opens the read-only inspector.</p>
+        <p class="page-sub">Edit drafts in blocks or JSON. Publish a draft to run it. ${taskHelp('Published and deprecated versions are locked. Edit copy and Build copy start a separate draft with the next available version. View opens the original.')}</p>
       </div>
       <div class="page-actions">
-        <button class="btn primary" id="newTaskBtn" type="button">${icon('plus', 14)} New Task</button>
+        <button class="btn" id="taskBuilderBtn" type="button">${icon('builder', 14)} New in Builder</button>
+        <button class="btn primary" id="newTaskBtn" type="button">${icon('plus', 14)} New JSON Task</button>
         <button class="btn" id="tasksRefresh" type="button">${icon('refresh', 14)} Refresh</button>
       </div>
     </div>
@@ -225,13 +247,9 @@ function viewTasks(root) {
       </div>
       <div class="card-body" id="taskList" style="padding:14px 16px"><div class="table-empty">Loading...</div></div>
     </div>
-    <div class="hint-box mt-12">
-      Tip: Task definitions are constrained JSON workflow graphs (nodes + edges + <code>$ref</code> expressions); see <code>docs/task_spec.md</code>.
-      Publish validation checks that methods are available, called subflows are published, and the workflow graph is valid; edited drafts must be published again to take effect.
-      Because published/deprecated versions are immutable in DuraCron, <strong>Edit</strong> copies the definition into a new draft version (next version number) that can be saved and published normally.
-      <strong>Delete</strong> removes draft versions in DuraCron; immutable versions cannot be deleted by DuraCron and are only hidden in this debugger (use <strong>Restore hidden</strong> to bring them back).
-    </div>`;
+    <div class="hint mt-12">Version actions ${taskHelp('Validate Draft checks the definition. Validate Publish also checks methods and subflows. Hide affects this debugger only. Delete removes drafts from the engine.')}</div>`;
   $('#newTaskBtn', root).addEventListener('click', () => openTaskEditor({ mode: 'create' }));
+  $('#taskBuilderBtn', root).addEventListener('click', () => openTab('builder', [uid()], {label:'New builder'}));
   $('#tasksRefresh', root).addEventListener('click', () => loadTasks(false));
   $('#taskFilter', root).addEventListener('input', (e) => {
     state.taskFilter = e.target.value;
@@ -252,6 +270,7 @@ function viewTasks(root) {
     const taskId = btn.getAttribute('data-task-id');
     const version = btn.getAttribute('data-task-version');
     const status = btn.getAttribute('data-task-status');
+    if (action === 'builder') return openSavedBuilder(taskId, version);
     if (action === 'edit') {
       if (status === 'draft') openTaskEditor({ mode: 'edit', taskId, version });
       else openTaskEditor({ mode: 'copy', taskId, version });
@@ -301,13 +320,13 @@ function renderTasksList() {
   const q = (state.taskFilter || '').trim().toLowerCase();
   const items = !q ? all : all.filter(t => `${t.task_id} ${t.name || ''} ${t.description || ''}`.toLowerCase().includes(q));
   const countEl = $('#taskCount');
-  if (countEl) countEl.textContent = String(all.length);
+  if (countEl) countEl.textContent = q ? items.length + ' / ' + all.length : String(all.length);
   const bar = hiddenBarHtml();
   if (!all.length) {
     patchHtml(listEl, `${bar}<div class="empty-state">
       <div class="empty-ico">${icon('tasks', 20)}</div>
-      <h4>No Task</h4>
-      <p> yet. Click New Task to create one from a template, or seed examples via API  (run<code>python scripts/seed_examples.py</code>).</p>
+      <h4>No tasks yet</h4>
+      <p>Start with Task Builder or create a JSON task.</p>
     </div>`);
     return;
   }
@@ -322,11 +341,11 @@ function taskCardHtml(t) {
   const versions = t.versions || [];
   const versionRows = versions.length ? versions.map(v => {
     const st = v.status;
-    const btns = [];
+    const btns = [`<button class="btn sm" data-task-action="builder" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" type="button">${icon('builder',12)} ${st === 'draft' ? 'Edit blocks' : 'Build copy'}</button>`];
     if (st === 'published') {
       btns.push(`<button class="btn primary sm" data-task-action="run" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" type="button">${icon('play', 11)} Run</button>`);
     }
-    btns.push(`<button class="btn sm" data-task-action="edit" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" data-task-status="${esc(st)}" type="button" title="${st === 'draft' ? 'Edit the draft definition' : 'Edit a copy of this version: creates the next draft version number, Save Draft / Save and Publish'}">${st === 'draft' ? 'Edit JSON' : 'Edit'}</button>`);
+    btns.push(`<button class="btn sm" data-task-action="edit" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" data-task-status="${esc(st)}" type="button" title="${st === 'draft' ? 'Edit the draft definition' : 'Edit a copy of this version: creates the next draft version number, Save Draft / Save and Publish'}">${st === 'draft' ? 'Edit JSON' : 'Edit copy'}</button>`);
     if (st !== 'draft') {
       btns.push(`<button class="btn ghost sm" data-task-action="view" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" type="button" title="Read-only inspector (structured fields + exact JSON)">View</button>`);
     }
@@ -344,7 +363,7 @@ function taskCardHtml(t) {
     }
     btns.push(`<button class="btn ghost sm" data-task-action="node-test" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" type="button" title="Run one method node synchronously without creating a Run">Node Test</button>`);
     btns.push(`<button class="btn ghost sm" data-task-action="export" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" type="button" title="Download definition JSON">${icon('download', 12)} Export</button>`);
-    btns.push(`<button class="btn ghost sm" data-task-action="delete" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" data-task-status="${esc(st)}" type="button" title="${st === 'draft' ? 'Delete this draft version in DuraCron' : 'Delete: DuraCron rejects deleting immutable versions, so this version is hidden from the debugger'}">${icon('trash', 11)} Delete</button>`);
+    btns.push(`<button class="btn ghost sm" data-task-action="delete" data-task-id="${esc(t.task_id)}" data-task-version="${esc(v.version)}" data-task-status="${esc(st)}" type="button" title="${st === 'draft' ? 'Delete this draft version in DuraCron' : 'Delete: DuraCron rejects deleting immutable versions, so this version is hidden from the debugger'}">${icon('trash', 11)} ${st === 'draft' ? 'Delete' : 'Hide'}</button>`);
     if (st === 'published' || st === 'deprecated') {
       btns.push(`<span class="version-lock" title="Published/deprecated versions are immutable in DuraCron: Edit creates a new draft version, Delete only hides it in this debugger">${icon('lock', 11)} Immutable</span>`);
     }
@@ -596,6 +615,7 @@ async function mountTaskEditor({ mode = 'create', taskId = null, version = null,
     <div class="toolbar">
       ${mode === 'create' ? `<select class="select sm" id="tplSelect" title="Select template">
         <option value="log">Template: basic log task (API)</option>
+        ${Object.keys(responseSamples).map(m=>`<option value="${m}">Webhook: ${m}${['sse','stream'].includes(m)?' (response_kit)':''}</option>`).join('')}
         <option value="webhook">Template: log + Response Task (Webhook)</option>
       </select>` : ''}
       <button class="btn ghost sm" id="fmtTaskBtn" type="button">Format</button>
@@ -650,7 +670,7 @@ async function mountTaskEditor({ mode = 'create', taskId = null, version = null,
         if (v) { populate(v); setMsg('<div class="validation-box success"><div class="v-title">Formatted JSON</div></div>'); }
       });
       const tplSel = $('#tplSelect', bodyEl);
-      if (tplSel) tplSel.addEventListener('change', () => { populate(tplSel.value === 'webhook' ? TASK_TPL_WEBHOOK : TASK_TPL_LOG); });
+      if (tplSel) tplSel.addEventListener('change', () => { populate(responseSamples[tplSel.value] ? responseTask(tplSel.value) : tplSel.value === 'webhook' ? TASK_TPL_WEBHOOK : TASK_TPL_LOG); });
 
       const copyBtn = $('[data-copy-editor]', bodyEl);
       if (copyBtn) copyBtn.addEventListener('click', () => copyText(ta.value, 'Task definition JSON copied'));
@@ -826,7 +846,7 @@ function taskReadonlyFormHtml(def, detail) {
     const cfg = node.config && typeof node.config === 'object' ? node.config : {};
     let summary = '-';
     if (node.node_type === 'method') summary = `${cfg.method_id || '-'}@${cfg.method_version || '-'}`;
-    else if (node.node_type === 'response') summary = `status ${cfg.status_code === undefined ? 200 : cfg.status_code}`;
+    else if (node.node_type === 'response') summary = `${cfg.body_mode || "json"} status ${cfg.status_code === undefined ? 200 : cfg.status_code}`;
     else if (node.node_type === 'end') {
       const mappings = cfg.output_mapping && typeof cfg.output_mapping === 'object' ? Object.keys(cfg.output_mapping) : [];
       summary = mappings.length ? `output_mapping: ${mappings.join(', ')}` : 'default output';
@@ -1180,3 +1200,15 @@ async function openNodeTestDialog(taskId, version, method=null) {
     }
   });
 }
+
+function taskHelp(message) {
+  const id = uid();
+  return `<button class="task-help" type="button" aria-label="Help: ${esc(message)}" popovertarget="${id}">?</button><span popover class="task-tip" id="${id}">${esc(message)}</span>`;
+}
+document.addEventListener('toggle', e => {
+  const tip = e.target;
+  if (e.newState !== 'open' || !tip.matches?.('.task-tip')) return;
+  const rect = tip.previousElementSibling.getBoundingClientRect();
+  tip.style.left = Math.max(6, Math.min(rect.left, innerWidth - tip.offsetWidth - 8)) + 'px';
+  tip.style.top = (rect.bottom + tip.offsetHeight + 10 < innerHeight ? rect.bottom + 6 : Math.max(6, rect.top - tip.offsetHeight - 6)) + 'px';
+}, true);

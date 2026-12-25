@@ -395,3 +395,5 @@ curl -s -X POST http://127.0.0.1:8000/tasks/loop_items/versions/1.0.0/run \
 ```
 
 (`examples/tasks/plugin/inventory_webhook.json` requires the `inventory@1.0.0` plugin to be enabled; `scripts/seed_examples.py` uploads and enables it automatically.)
+
+See [Response kit and workflow examples](response_kit_walkthrough.md).

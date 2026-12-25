@@ -183,6 +183,11 @@ def _validate_config(config: Any) -> dict:
                     errors.append(_config_error(f"config.default_responses.{key}", "INVALID",
                                                 "default response entry must be an object"))
                     continue
+                from app.http_modes import check_config
+                try:
+                    check_config(val, default=True)
+                except EngineError as exc:
+                    errors.append(_config_error(f"config.default_responses.{key}", exc.code, exc.message))
                 sc = val.get("status_code")
                 if not isinstance(sc, int) or isinstance(sc, bool) or sc < 100 or sc > 599:
                     errors.append(_config_error(f"config.default_responses.{key}.status_code", "INVALID",
@@ -245,6 +250,9 @@ class RouteService:
             errors.append({"field": "enabled", "code": "INVALID", "message": "enabled must be a boolean"})
         try:
             config = _validate_config(merged.get("config"))
+            from app.http_modes import prepare
+            for entry in (config.get("default_responses") or {}).values():
+                prepare(entry, self.settings)
         except EngineError as exc:
             errors.append({"field": "config", "code": "INVALID", "message": exc.message})
             config = {}
@@ -260,13 +268,15 @@ class RouteService:
             "config": config,
         }
 
-    def _check_task_binding(self, task_id: str, task_version: str) -> None:
+    def _check_task_binding(self, task_id: str, task_version: str, method: str) -> None:
         # validates task/version exists, is published and allows the webhook trigger type
-        self.task_service.get_runnable_version(task_id, task_version, trigger_type="webhook")
+        _, task = self.task_service.get_runnable_version(task_id, task_version, trigger_type="webhook")
+        if method not in ("GET","POST") and any(n.get("config",{}).get("body_mode") in ("stream","sse") for n in task.nodes.values()):
+            raise EngineError(ROUTE_INVALID, "Live responses require GET or POST")
 
     def create_route(self, data: Any, *, actor: str = "anonymous", request_id: Optional[str] = None) -> dict:
         clean = self._validate_payload(data)
-        self._check_task_binding(clean["task_id"], clean["task_version"])
+        self._check_task_binding(clean["task_id"], clean["task_version"], clean["http_method"])
         now = now_ts()
         route_id = new_id("rte_")
         with self.db.transaction() as conn:
@@ -341,8 +351,8 @@ class RouteService:
                 "enabled": existing["enabled"], "config": existing["config"],
             }
             clean = self._validate_payload(data, existing=existing_for_merge)
-            if "task_id" in data or "task_version" in data:
-                self._check_task_binding(clean["task_id"], clean["task_version"])
+            if "task_id" in data or "task_version" in data or "http_method" in data:
+                self._check_task_binding(clean["task_id"], clean["task_version"], clean["http_method"])
             conflict = conn.execute(
                 text("SELECT route_id FROM routes WHERE path=:p AND http_method=:m AND route_id != :rid"),
                 {"p": clean["path"], "m": clean["http_method"], "rid": route_id},

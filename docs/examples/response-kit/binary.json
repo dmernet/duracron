@@ -1,0 +1,43 @@
+{
+  "task_id": "demo_binary",
+  "name": "demo_binary",
+  "version": "1.0.0",
+  "entry_node_id": "start",
+  "trigger_types": [
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 120
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "config": {
+        "body_mode": "binary",
+        "encoding": "base64",
+        "body": "AP8="
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "respond"
+    },
+    {
+      "source": "respond",
+      "target": "end"
+    }
+  ]
+}

@@ -30,3 +30,4 @@ tzdata==2026.6
 Jinja2==3.1.6
 PyYAML==6.0.5
 cryptography==51.0.1
+regex==2025.11.3

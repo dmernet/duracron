@@ -21,9 +21,9 @@ class RecoveryService:
         self.last_scan_at: Optional[float] = None
         self.scan_count = 0
 
-    def run_once(self) -> dict:
+    def run_once(self, *, periodic=False) -> dict:
         timed_out = self.backend.timeout_due_runs()  # type: ignore[attr-defined]
-        recovered = self.backend.recover_all()  # type: ignore[attr-defined]
+        recovered = self.backend.recover_due() if periodic else self.backend.recover_all()
         self.last_scan_at = time.time()
         self.scan_count += 1
         if timed_out or recovered:
@@ -50,7 +50,7 @@ class RecoveryService:
             if self._stop.is_set():
                 break
             try:
-                await asyncio.to_thread(self.run_once)
+                await asyncio.to_thread(self.run_once, periodic=True)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

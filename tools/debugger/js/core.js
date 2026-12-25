@@ -54,6 +54,7 @@ const ICON_PATHS = {
   queue: '<path d="M4 6h16M4 12h16M4 18h10"/><circle cx="19" cy="18" r="2.5"/>',
   runs: '<circle cx="12" cy="12" r="9"/><path d="M10 8l6 4-6 4V8z"/>',
   tasks: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/>',
+  builder: '<path d="M4 20l4-1 10-10-3-3L5 16l-1 4z"/><path d="M14 6l4 4"/><path d="M5 19h4"/>',
   methods: '<path d="M8 3h8l4 4v14H4V3h4z"/><path d="M9 12h6M9 16h6M9 8h3"/>',
   plugins: '<path d="M9 3h6v4a2 2 0 1 0 4 0h2v6h-4a2 2 0 1 0 0 4v4H9v-4a2 2 0 1 0-4 0H3V7h6a2 2 0 0 0 0-4z"/>',
   routes: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H14a4 4 0 0 0 4-4V8.5"/>',
@@ -425,6 +426,9 @@ async function transport(method, path, opts = {}) {
   if (opts.absoluteUrl) url = opts.absoluteUrl;
   else url = baseUrl() + path;
   const logHdrs = Object.assign({}, hdrs);
+  for (const key of Object.keys(logHdrs)) {
+    if (key.toLowerCase() === 'x-duracron-resume-token') delete logHdrs[key];
+  }
   if (logHdrs['Authorization']) logHdrs['Authorization'] = 'Bearer ***';
   if (logHdrs['authorization']) logHdrs['authorization'] = 'Bearer ***';
 
@@ -445,7 +449,17 @@ async function transport(method, path, opts = {}) {
     res.ok = resp.ok;
     const hdrsObj = {};
     resp.headers.forEach((v, k) => { hdrsObj[k.toLowerCase()] = v; });
+    const capability=hdrsObj['x-duracron-resume-token'];
+    delete hdrsObj['x-duracron-resume-token'];
     res.headers = hdrsObj;
+    const mode=hdrsObj['x-duracron-stream-mode'] || (hdrsObj['content-type']?.startsWith('text/event-stream')?'sse':'');
+    if(opts.live && resp.ok && resp.body && (mode || opts.live.mode!=='auto')){
+      clearTimeout(timer);
+      res.live=true;
+      await opts.live.consume(resp,mode||opts.live.mode,capability,controller,res.duration);
+      return res;
+    }
+    if(opts.live?.resume){clearTimeout(timer);return res;}
     if(opts.binary && resp.ok)res.blob=await resp.blob();
     const text = res.blob?'':await resp.text();
     res.text = text;
@@ -618,8 +632,9 @@ function showModal({ title, subtitle = '', body = '', size = 'md', onMount = nul
       <div class="modal-body">${body}</div>
     </div>`;
   const previous=document.activeElement;
+  const panel = $('.modal', root);
   let dirty=false;
-  panel.addEventListener('input',()=>dirty=true);
+  panel.addEventListener('input',e=>{if(e.target.type!=='search')dirty=true;});
   panel.addEventListener('keydown',e=>{
     if(e.key!=='Tab')return;
     const buttons=$$('button,input,textarea,select,a[href]',panel).filter(x=>!x.disabled&&x.offsetWidth);
@@ -627,7 +642,6 @@ function showModal({ title, subtitle = '', body = '', size = 'md', onMount = nul
     else if(!e.shiftKey&&document.activeElement===buttons.at(-1)){e.preventDefault();buttons[0]?.focus();}
   });
   const backdrop = $('[data-modal-backdrop]', root);
-  const panel = $('.modal', root);
   requestAnimationFrame(() => { backdrop.classList.add('open'); panel.classList.add('open'); });
   document.body.classList.add('modal-open');
   let closed = false;

@@ -101,9 +101,12 @@ runs = Table(
     Column("response_status_code", Integer),
     Column("response_headers_json", Text),
     Column("response_body_json", Text),
+    Column("response_body_mode", Text, nullable=False, server_default="json"),
+    Column("response_meta_json", Text),
     Column("response_committed_at", Float),
     Column("idempotency_scope", String(32)),
     Column("idempotency_key", String(255)),
+    Column("scheduled_for", Float),
     Column("cancel_requested", Integer, nullable=False, default=0),
     Column("run_timeout_at", Float),
     Column("created_at", Float, nullable=False),
@@ -308,6 +311,8 @@ idempotency_keys = Table(
     Column("response_status_code", Integer),
     Column("response_headers_json", Text),
     Column("response_body_json", Text),
+    Column("response_body_mode", Text, nullable=False, server_default="json"),
+    Column("response_meta_json", Text),
     Column("created_at", Float, nullable=False),
     UniqueConstraint("scope", "key", name="uq_idempotency_scope_key"),
 )
@@ -529,3 +534,105 @@ Index(
     sqlite_where=text("bundle_plugin_id IS NOT NULL"),
 )
 
+
+stream_sessions = Table(
+    "stream_sessions", metadata,
+    Column("stream_id", Text, primary_key=True),
+    Column("run_id", Text, nullable=False, unique=True),
+    Column("route_id", Text, nullable=False),
+    Column("mode", Text, nullable=False),
+    Column("state", Text, nullable=False),
+    Column("options_json", Text, nullable=False),
+    Column("owner_epoch", Text, nullable=False),
+    Column("opened_at", Float, nullable=False),
+    Column("last_data_at", Float, nullable=False),
+    Column("closed_at", Float),
+    Column("expires_at", Float, index=True),
+    Column("last_seq", Integer, nullable=False, server_default="0"),
+    Column("byte_count", Integer, nullable=False, server_default="0"),
+    Column("event_count", Integer, nullable=False, server_default="0"),
+    Column("error_code", Text),
+    Column("resume_token_hash", Text),
+    Column("payload_purged_at", Float),
+)
+stream_events = Table(
+    "stream_events", metadata,
+    Column("stream_id", Text, ForeignKey("stream_sessions.stream_id", ondelete="CASCADE"), primary_key=True),
+    Column("seq", Integer, primary_key=True),
+    Column("event_name", Text, nullable=False),
+    Column("data_json", Text, nullable=False),
+    Column("wire_bytes", Integer, nullable=False),
+    Column("created_at", Float, nullable=False),
+)
+
+bundle_plans = Table("bundle_plans", metadata,
+    Column("plan_id", Text, primary_key=True), Column("plugin_id", Text), Column("plugin_version", Text),
+    Column("actor", Text), Column("options_json", Text), Column("snapshot_json", Text), Column("expires_at", Float))
+bundle_operations = Table("bundle_operations", metadata,
+    Column("operation_id", Text, primary_key=True), Column("plan_id", Text, unique=True),
+    Column("phase", Text), Column("snapshot_json", Text), Column("actor", Text),
+    Column("created_at", Float), Column("updated_at", Float), Column("failure_code", Text))
+business_schema_owners = Table("business_schema_owners", metadata,
+    Column("plugin_id", Text, primary_key=True), Column("schema_key", Text, primary_key=True),
+    Column("table_name", Text, unique=True), Column("revision", Integer), Column("physical_hash", Text))
+business_migrations = Table("business_migrations", metadata,
+    Column("plugin_id", Text, primary_key=True), Column("schema_key", Text, primary_key=True),
+    Column("from_revision", Integer, primary_key=True), Column("to_revision", Integer),
+    Column("digest", Text), Column("operation_id", Text))
+
+run_definitions = Table(
+    "run_definitions", metadata,
+    Column("run_id", String(64), ForeignKey("runs.run_id", ondelete="CASCADE"), primary_key=True),
+    Column("definition_json", Text, nullable=False),
+    Column("definition_hash", Text, nullable=False),
+    Column("revision", Integer, nullable=False),
+)
+
+stream_budget = Table(
+    "stream_budget", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("retained", Integer, nullable=False),
+)
+artifact_unlinks = Table(
+    "artifact_unlinks", metadata,
+    Column("artifact_id", Text, primary_key=True),
+    Column("created_at", Float, nullable=False),
+)
+log_usage = Table(
+    "log_usage", metadata,
+    Column("execution_id", Text, primary_key=True),
+    Column("run_id", Text, nullable=False, index=True),
+    Column("used", Integer, nullable=False),
+    Column("last_seq", Integer, nullable=False),
+    Column("truncated", Integer, nullable=False),
+)
+review_indexes = (
+    Index("ix_runs_kind_page", runs.c.run_kind, runs.c.created_at, runs.c.run_id),
+    Index("ix_runs_page", runs.c.created_at, runs.c.run_id),
+    Index("ix_runs_retention", runs.c.finished_at, runs.c.run_id,
+          sqlite_where=text("status IN ('success','failed','cancelled')")),
+    Index("ix_stream_purge", stream_sessions.c.expires_at, stream_sessions.c.stream_id,
+          sqlite_where=text("payload_purged_at IS NULL AND state!='OPEN'")),
+    Index("ix_stream_live", stream_sessions.c.state, stream_sessions.c.mode),
+)
+
+
+def initialize_stream_budget(conn):
+    conn.exec_driver_sql(
+        "INSERT INTO stream_budget(id, retained) SELECT 1, coalesce(sum(wire_bytes),0)"
+        " FROM stream_events WHERE true ON CONFLICT(id) DO UPDATE SET retained=excluded.retained")
+    for operation, delta in (("INSERT", "+NEW.wire_bytes"), ("DELETE", "-OLD.wire_bytes")):
+        conn.exec_driver_sql(
+            f"CREATE TRIGGER IF NOT EXISTS stream_bytes_{operation} AFTER {operation} ON stream_events"
+            f" BEGIN UPDATE stream_budget SET retained=retained{delta} WHERE id=1; END")
+
+package_moves = Table(
+    "package_moves", metadata,
+    Column("operation_id", Text, primary_key=True),
+    Column("source", Text, nullable=False),
+    Column("destination", Text, nullable=False),
+    Column("identity", Text, nullable=False),
+    Column("hashes_json", Text, nullable=False),
+    Column("manifest_digest", Text, nullable=False, server_default=""),
+    Column("committed", Integer, nullable=False, server_default="0"),
+)

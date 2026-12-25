@@ -1,0 +1,8 @@
+{
+  "task_id": "demo_page",
+  "name": "demo_page",
+  "task_version": "1.0.0",
+  "path": "demo/page",
+  "http_method": "GET",
+  "config": {}
+}

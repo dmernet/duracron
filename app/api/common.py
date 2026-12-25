@@ -215,3 +215,11 @@ def parse_cursor(request: Request, default_limit: int = 50, maximum_limit: int =
         raise EngineError(INVALID_REQUEST, f"Query parameter 'limit' must be between 1 and {maximum_limit}",
                           details=[{"field": "limit", "value": limit}])
     return after_id, limit
+
+
+def optional_bool(body: dict, *names: str) -> bool:
+    values = [body[name] for name in names if name in body]
+    if any(type(v) is not bool for v in values) or len(set(values)) > 1:
+        raise EngineError(INVALID_REQUEST, "Expected consistent boolean options",
+                          details=[{"field": name} for name in names if name in body])
+    return values[0] if values else False

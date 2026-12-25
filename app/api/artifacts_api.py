@@ -4,7 +4,9 @@ from __future__ import annotations
 import os
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile
+from fastapi import APIRouter, Depends, Request
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 from fastapi.responses import Response
 
 from app.api.common import ok, parse_pagination, require_admin
@@ -30,36 +32,69 @@ def _sanitize_upload_name(raw: str) -> str:
 
 
 @router.post("/artifacts", tags=["artifacts"])
-async def create_artifact(
-    request: Request,
-    file: UploadFile = File(...),
-    name: Optional[str] = None,
-    ttl_seconds: Optional[int] = None,
-    run_id: Optional[str] = None,
-) -> Any:
+async def create_artifact(request: Request) -> Any:
     engine = _engine(request)
-    content = await file.read()
-    if len(content) > int(engine.settings.artifact_max_bytes):
-        raise EngineError(ARTIFACT_TOO_LARGE, "Artifact exceeds the upload limit",
-                          details=[{"size_bytes": len(content), "limit": engine.settings.artifact_max_bytes}])
-    if ttl_seconds is not None:
-        if not isinstance(ttl_seconds, int) or ttl_seconds < 1 or ttl_seconds > int(engine.settings.artifact_ttl_seconds):
-            raise EngineError(ARTIFACT_INVALID, "ttl_seconds is out of range",
-                              details=[{"field": "ttl_seconds"}])
-    if run_id is not None:
-        with engine.db.read() as conn:
-            from sqlalchemy import text
-            row = conn.execute(text("SELECT 1 FROM runs WHERE run_id=:rid"), {"rid": run_id}).fetchone()
-        if row is None:
-            raise EngineError(ARTIFACT_INVALID, f"Unknown run_id: {run_id}", details=[{"field": "run_id"}])
-    artifact_name = name if name else _sanitize_upload_name(file.filename or "artifact")
-    content_type = file.content_type or "application/octet-stream"
-    data = await _call(
-        engine.artifact_service.store, artifact_name, content, content_type,
-        run_id=run_id, node_id=None, created_by=get_actor(request), ttl_seconds=ttl_seconds,
-    )
-    meta = await _call(engine.artifact_service.get_meta, data["artifact_id"])
-    return ok(meta, 201)
+    limit = engine.settings.artifact_max_bytes
+
+    async def bounded_body():
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > limit + 65536:
+                raise EngineError(ARTIFACT_TOO_LARGE, "Multipart request exceeds upload budget")
+            yield chunk
+
+    parser = MultiPartParser(request.headers, bounded_body(), max_files=1, max_fields=3, max_part_size=4096)
+    try:
+        form = await parser.parse()
+    except BaseException as exc:
+        for handle in parser._files_to_close_on_error:
+            handle.close()
+        if isinstance(exc, (MultiPartException, ValueError)):
+            raise EngineError(ARTIFACT_INVALID, "Invalid multipart upload") from exc
+        raise
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise EngineError(ARTIFACT_INVALID, "Expected a file part")
+        if file.size is not None and file.size > limit:
+            raise EngineError(ARTIFACT_TOO_LARGE, "Artifact exceeds upload limit")
+
+        def field(key):
+            values = form.getlist(key) + request.query_params.getlist(key)
+            if any(not isinstance(v, str) for v in values) or len(set(values)) > 1:
+                raise EngineError(ARTIFACT_INVALID, f"Conflicting {key} values")
+            return values[0] if values else None
+
+        ttl = field("ttl_seconds")
+        if ttl is not None:
+            if not ttl.isascii() or not ttl.isdigit() or len(ttl) > 12 or not 1 <= int(ttl) <= engine.settings.artifact_ttl_seconds:
+                raise EngineError(ARTIFACT_INVALID, "ttl_seconds is out of range")
+            ttl = int(ttl)
+        name = field("name")
+        if name is None:
+            name = _sanitize_upload_name(file.filename or "artifact")
+        run_id = field("run_id")
+        if run_id == "":
+            raise EngineError(ARTIFACT_INVALID, "Invalid run_id")
+        service = engine.artifact_service
+        actor = get_actor(request)
+
+        def publish():
+            service.ensure_dir()
+            staged = service.stage(run_id, None, name, file.content_type or "application/octet-stream")
+            try:
+                while chunk := file.file.read(65536):
+                    staged.write(chunk)
+                data = staged.finish(ttl_seconds=ttl, actor=actor, verify_run=True)
+                return service.get_meta(data["artifact_id"])
+            finally:
+                staged.abort()
+
+        import anyio
+        return ok(await anyio.to_thread.run_sync(publish), 201)
+    finally:
+        await form.close()
 
 
 @router.get("/artifacts", tags=["artifacts"])

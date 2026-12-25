@@ -1,0 +1,81 @@
+{
+  "task_id": "demo_report",
+  "name": "demo_report",
+  "version": "1.0.0",
+  "entry_node_id": "start",
+  "trigger_types": [
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 120,
+    "expression_language": "dc1"
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "lookup",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.db_query",
+        "method_version": "1.0.0",
+        "inputs": {
+          "sql": "SELECT title FROM demo_pages WHERE id = ?",
+          "params": [
+            1
+          ]
+        }
+      }
+    },
+    {
+      "node_id": "render",
+      "node_type": "method",
+      "config": {
+        "method_id": "demo.render",
+        "method_version": "1.0.0",
+        "inputs": {
+          "title": "${nodes.lookup.output.rows[0]?.title ?? 'Ready'}"
+        }
+      }
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "config": {
+        "body_mode": "text",
+        "headers": {
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "body": {
+          "$ref": "nodes.render.output.html"
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "lookup"
+    },
+    {
+      "source": "lookup",
+      "target": "render"
+    },
+    {
+      "source": "render",
+      "target": "respond"
+    },
+    {
+      "source": "respond",
+      "target": "end"
+    }
+  ]
+}

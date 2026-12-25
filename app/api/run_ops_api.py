@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 
 from app.api.common import ok, read_json_object, require_admin
+from app.api.common import optional_bool
 from app.api.middleware import get_actor, get_request_id
 from app.core.errors import INVALID_REQUEST, EngineError
 from app.core.utils import iso_to_ts
@@ -44,6 +45,7 @@ async def test_node(task_id: str, version: str, node_id: str, request: Request) 
     if unknown:
         raise EngineError(INVALID_REQUEST, f"Unknown field(s): {', '.join(unknown)}",
                           details=[{"field": k} for k in unknown])
+    optional_bool(body, "allow_side_effects")
     return ok(await _call(node_test, engine, task_id, version, node_id, body,
                           actor=get_actor(request), request_id=get_request_id(request)))
 

@@ -208,6 +208,11 @@ class MethodRegistry:
                                   details=[{"provider_id": row["provider_id"], "provider_version": row["provider_version"]}])
         return row
 
+    def ensure_frozen_function(self, pin):
+        if self._plugin_provider is None:
+            raise EngineError(FROZEN_PROVIDER_UNAVAILABLE, "No plugin provider")
+        self._plugin_provider.ensure_frozen_function(pin)
+
     def resolve_for_frozen_run(self, dep: dict) -> ResolvedMethod:
         """Resolve a Method using the provider frozen in a Run's dependency snapshot."""
         method_id = dep.get("method_id")
@@ -271,7 +276,11 @@ class MethodRegistry:
                 "provider_id": row["provider_id"],
                 "provider_version": row["provider_version"],
             })
+        from app.functions.registry import snapshot
+        with self.db.read() as conn:
+            functions=snapshot(conn,task_id,task_version)
         return {
+            **({"functions":functions,"expression_language":"dc1"} if functions else {}),
             "task_id": task_id,
             "task_version": task_version,
             "definition_hash": definition_hash,

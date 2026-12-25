@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from sqlalchemy import text
+from app.runs.waits import waiting_for
 
 from app.core.config import Settings
 from app.core.errors import (
@@ -16,6 +17,41 @@ from app.core.utils import json_dumps, json_loads, sha256_hex, ts_to_iso
 from app.execution.interface import RunSubmission
 from app.storage.database import DatabaseBackend
 from app.task_engine.schema import validate_schema
+
+
+def validate_run_input(settings, input_data):
+    if input_data is None:
+        input_data = {}
+    if not isinstance(input_data, dict):
+        raise EngineError(
+            TASK_VALIDATION_ERROR,
+            "Run input must be a JSON object",
+            details=[{"field": "input", "code": "INVALID_INPUT_TYPE",
+                      "message": "input must be an object"}],
+        )
+    from app.core.utils import compact_json_bytes
+
+    try:
+        input_size = compact_json_bytes(input_data)
+    except (TypeError, ValueError):
+        raise EngineError(TASK_VALIDATION_ERROR, "Run input must be JSON serializable")
+    if input_size > int(settings.max_inline_output_bytes):
+        raise EngineError(
+            PAYLOAD_TOO_LARGE,
+            "Run input exceeds the inline payload budget",
+            details=[{"size_bytes": input_size, "limit": settings.max_inline_output_bytes}],
+        )
+    return input_data
+
+
+def validate_run_schema(defn, task_id, version, input_data):
+    schema_errors = validate_schema(defn.input_schema, input_data)
+    if schema_errors:
+        raise EngineError(
+            TASK_VALIDATION_ERROR,
+            f"Run input does not match input_schema of {task_id}@{version}",
+            details=[{"field": e, "code": "INPUT_SCHEMA_VIOLATION"} for e in schema_errors],
+        )
 
 
 def format_run(rd: Optional[dict]) -> Optional[dict]:
@@ -73,36 +109,15 @@ class RunService:
         run_kind: str = "production",
         triggered_by: Optional[str] = None,
         rerun_of: Optional[str] = None,
+        audit: Optional[tuple[str, Optional[str], str]] = None,
+        occurrence=None,
     ) -> dict:
-        if input_data is None:
-            input_data = {}
-        if not isinstance(input_data, dict):
-            raise EngineError(
-                TASK_VALIDATION_ERROR,
-                "Run input must be a JSON object",
-                details=[{"field": "input", "code": "INVALID_INPUT_TYPE",
-                          "message": "input must be an object"}],
-            )
-        from app.core.utils import compact_json_bytes
-
-        try:
-            input_size = compact_json_bytes(input_data)
-        except (TypeError, ValueError):
-            input_size = -1
-        if input_size > int(self.settings.max_inline_output_bytes):
-            raise EngineError(
-                PAYLOAD_TOO_LARGE,
-                "Run input exceeds the inline payload budget",
-                details=[{"size_bytes": input_size, "limit": self.settings.max_inline_output_bytes}],
-            )
+        input_data = validate_run_input(self.settings, input_data)
         tv, defn = self.task_service.get_runnable_version(task_id, version, trigger_type=trigger_source)
-        schema_errors = validate_schema(defn.input_schema, input_data)
-        if schema_errors:
-            raise EngineError(
-                TASK_VALIDATION_ERROR,
-                f"Run input does not match input_schema of {task_id}@{version}",
-                details=[{"field": e, "code": "INPUT_SCHEMA_VIOLATION"} for e in schema_errors],
-            )
+        validate_run_schema(defn, task_id, version, input_data)
+        from app.execution.interface import definition_uses_live_streams, require_stream_capability
+        if definition_uses_live_streams(defn):
+            require_stream_capability(self.backend)
         if idempotency_scope == "api" and idempotency_key and request_hash is None:
             request_hash = sha256_hex(json_dumps({
                 "task_id": task_id, "task_version": version, "input": input_data,
@@ -126,7 +141,7 @@ class RunService:
             task_max_concurrent_runs=defn.settings.get("max_concurrent_runs"),
             run_kind=run_kind,
             triggered_by=triggered_by or "anonymous",
-            rerun_of=rerun_of,
+            rerun_of=rerun_of, audit=audit, occurrence=occurrence,
         )
         result = self.backend.submit_run(submission)
         result["run"] = format_run(result.get("run"))
@@ -138,6 +153,10 @@ class RunService:
     def get_run(self, run_id: str) -> dict:
         rd = format_run(self.backend.get_run_status(run_id))  # type: ignore[return-value]
         if rd is not None:
+            if rd.get("response_body_mode") in ("stream","sse"):
+                with self.db.read() as conn:
+                    summary = conn.execute(text("SELECT mode,stream_id,state,byte_count,event_count,last_seq,opened_at,closed_at,expires_at,error_code FROM stream_sessions WHERE run_id=:r"),{"r":run_id}).mappings().first()
+                    rd["stream"] = dict(summary) if summary else None
             wf = self._waiting_for(run_id)
             rd["waiting_for"] = wf
             rd["waiting_reason"] = wf[0]["kind"] if wf else None
@@ -145,23 +164,7 @@ class RunService:
 
     def _waiting_for(self, run_id: str) -> list:
         with self.db.read() as conn:
-            rows = conn.execute(
-                text("SELECT node_id, wait_kind, wait_signal_name, wait_deadline_at FROM node_executions"
-                     " WHERE run_id=:rid AND status='waiting'"),
-                {"rid": run_id},
-            ).fetchall()
-        entries = []
-        for r in rows:
-            m = dict(r._mapping)
-            entries.append({
-                "kind": m.get("wait_kind"),
-                "node_id": m.get("node_id"),
-                "signal_name": m.get("wait_signal_name"),
-                "deadline_at": ts_to_iso(m.get("wait_deadline_at")),
-            })
-        entries.sort(key=lambda e: (e["node_id"] is not None, e["node_id"] or "", e["kind"] or "",
-                                    e["signal_name"] is not None, e["signal_name"] or ""))
-        return entries
+            return waiting_for(conn, [run_id])[run_id]
 
     def _run_exists(self, conn: Any, run_id: str) -> bool:
         row = conn.execute(text("SELECT 1 FROM runs WHERE run_id=:rid"), {"rid": run_id}).fetchone()
@@ -194,9 +197,13 @@ class RunService:
                 text(f"SELECT * FROM runs{clause} ORDER BY created_at DESC, run_id DESC LIMIT :limit OFFSET :offset"),
                 {**params, "limit": page_size, "offset": (page - 1) * page_size},
             ).fetchall()
+            waits = waiting_for(conn, [row.run_id for row in rows])
         from app.execution.builtin.backend import run_row_to_dict
 
         items = [format_run(run_row_to_dict(r)) for r in rows]
+        for item in items:
+            group = waits[item["run_id"]]
+            item.update(waiting_for=group, waiting_reason=group[0]["kind"] if group else None)
         return {"total": int(total), "page": page, "page_size": page_size, "items": items}
 
     def list_run_nodes(self, run_id: str, *, page: int = 1, page_size: int = 100) -> dict:
@@ -214,6 +221,14 @@ class RunService:
                 {"rid": run_id, "limit": page_size, "offset": (page - 1) * page_size},
             ).fetchall()
         items = [format_node_execution(dict(r._mapping)) for r in rows]
+        active = {item["execution_id"]: item for item in items
+                  if item["node_type"] == "loop" and item["status"] == "running"}
+        if active:
+            for scope in self.backend.get_execution_state(run_id).get("scopes", {}).values():
+                if scope.get("type") == "loop" and scope.get("execution_id") in active:
+                    active[scope["execution_id"]]["progress"] = {
+                        key: scope.get(key) for key in ("mode", "phase", "count", "limit")
+                    }
         return {"total": int(total), "page": page, "page_size": page_size, "items": items}
 
     def list_run_events(self, run_id: str, *, page: int = 1, page_size: int = 100) -> dict:
@@ -240,11 +255,11 @@ class RunService:
         } for r in rows]
         return {"total": int(total), "page": page, "page_size": page_size, "items": items}
 
-    def cancel_run(self, run_id: str) -> dict:
-        return format_run(self.backend.cancel_run(run_id))  # type: ignore[return-value]
+    def cancel_run(self, run_id: str, *, audit=None) -> dict:
+        return format_run(self.backend.cancel_run(run_id, audit=audit))  # type: ignore[return-value]
 
-    def resume_run(self, run_id: str, *, confirm_side_effect: bool = False) -> dict:
-        return format_run(self.backend.resume_run(run_id, allow_side_effect_retry=bool(confirm_side_effect)))  # type: ignore[return-value]
+    def resume_run(self, run_id: str, *, confirm_side_effect: bool = False, audit=None) -> dict:
+        return format_run(self.backend.resume_run(run_id, allow_side_effect_retry=confirm_side_effect is True, audit=audit))  # type: ignore[return-value]
 
     def get_execution_state(self, run_id: str) -> dict:
         return self.backend.get_execution_state(run_id)

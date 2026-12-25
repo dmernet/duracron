@@ -1,0 +1,8 @@
+{
+  "task_id": "demo_binary",
+  "name": "demo_binary",
+  "task_version": "1.0.0",
+  "path": "demo/binary",
+  "http_method": "GET",
+  "config": {}
+}

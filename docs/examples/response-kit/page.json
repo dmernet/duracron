@@ -1,0 +1,62 @@
+{
+  "task_id": "demo_page",
+  "name": "demo_page",
+  "version": "1.0.0",
+  "entry_node_id": "start",
+  "trigger_types": [
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 120
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "render",
+      "node_type": "method",
+      "config": {
+        "method_id": "demo.render",
+        "method_version": "1.0.0",
+        "inputs": {
+          "title": "Ready"
+        }
+      }
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "config": {
+        "body_mode": "text",
+        "headers": {
+          "Content-Type": "text/html; charset=utf-8"
+        },
+        "body": {
+          "$ref": "nodes.render.output.html"
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "render"
+    },
+    {
+      "source": "render",
+      "target": "respond"
+    },
+    {
+      "source": "respond",
+      "target": "end"
+    }
+  ]
+}

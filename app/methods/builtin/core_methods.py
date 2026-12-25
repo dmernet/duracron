@@ -7,7 +7,10 @@ import hmac
 import json
 import os
 import re
-import subprocess
+import sys
+import threading
+from collections import OrderedDict
+from .process_runner import run_process
 import uuid
 from typing import Any
 
@@ -25,8 +28,6 @@ from app.core.errors import (
     INVALID_SCHEMA,
     PAYLOAD_TOO_LARGE,
     SCRIPT_FAILED,
-    SCRIPT_TIMEOUT,
-    SCRIPT_UNAVAILABLE,
     SHELL_FAILED,
     TEMPLATE_OUTPUT_TOO_LARGE,
     TEMPLATE_RENDER_FAILED,
@@ -66,8 +67,8 @@ def _safe_relative(path: str, base: str) -> str:
     normalized = os.path.normpath(path.replace("/", os.sep))
     if normalized.startswith("..") or os.path.isabs(normalized):
         raise MethodBusinessError(FILE_PATH_INVALID, "path escapes the work directory")
-    full = os.path.abspath(os.path.join(base, normalized))
-    base_abs = os.path.abspath(base)
+    full = os.path.realpath(os.path.join(base, normalized))
+    base_abs = os.path.realpath(base)
     if not (full == base_abs or full.startswith(base_abs + os.sep)):
         raise MethodBusinessError(FILE_PATH_INVALID, "path escapes the work directory")
     return full
@@ -99,6 +100,67 @@ class JsonSchemaValidateMethod(BaseMethod):
         return {"valid": not errors, "errors": [{"path": e, "keyword": "schema", "message": e} for e in errors]}
 
 
+_TEMPLATE_ENVIRONMENTS: dict[bool, Any] = {}
+
+
+class _TemplateCache:
+    """Size-bounded cache for compiled templates; render contexts stay per call."""
+
+    def __init__(self, max_entries: int = 64, max_bytes: int = 1048576) -> None:
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._entries: OrderedDict = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key):
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                return None
+            self._entries.move_to_end(key)
+            return item[0]
+
+    def put(self, key, template: Any, size: int) -> None:
+        if size > self.max_bytes:
+            return
+        with self._lock:
+            previous = self._entries.pop(key, None)
+            if previous is not None:
+                self._bytes -= previous[1]
+            while self._entries and (
+                len(self._entries) >= self.max_entries or self._bytes + size > self.max_bytes
+            ):
+                _, (_, evicted) = self._entries.popitem(last=False)
+                self._bytes -= evicted
+            self._entries[key] = (template, size)
+            self._bytes += size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+
+
+_TEMPLATE_CACHE = _TemplateCache()
+
+
+def _template_environment(strict: bool):
+    """Reuse one immutable sandboxed environment per undefined-value policy."""
+    env = _TEMPLATE_ENVIRONMENTS.get(strict)
+    if env is None:
+        import jinja2
+        import jinja2.sandbox  # noqa: F401  (registers the sandbox submodule)
+
+        env = jinja2.sandbox.SandboxedEnvironment(
+            autoescape=False,
+            undefined=jinja2.StrictUndefined if strict else jinja2.Undefined,
+            cache_size=0,
+        )
+        _TEMPLATE_ENVIRONMENTS[strict] = env
+    return env
+
+
 class TemplateRenderMethod(BaseMethod):
     method_id = "core.template_render"
     version = "1.0.0"
@@ -114,22 +176,32 @@ class TemplateRenderMethod(BaseMethod):
     idempotency = "execution_id"
     side_effect = False
 
+    def __init__(self, settings: Any) -> None:
+        self._settings = settings
+
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
-        import jinja2
-        import jinja2.sandbox  # noqa: F401  (registers the sandbox submodule)
         template = inputs["template"]
+        if not isinstance(template, str) or not 1 <= len(template.encode("utf-8")) <= 65536:
+            raise MethodBusinessError("METHOD_INPUT_INVALID", "Invalid template")
         data = inputs.get("data") or {}
-        strict = bool(inputs.get("strict", True))
-        env = jinja2.sandbox.SandboxedEnvironment(
-            autoescape=False, undefined=jinja2.StrictUndefined if strict else jinja2.Undefined,
-        )
+        strict = inputs.get("strict", True)
+        if not isinstance(data, dict) or type(strict) is not bool:
+            raise MethodBusinessError("METHOD_INPUT_INVALID", "Invalid template inputs")
+        env = _template_environment(strict)
+        key = (strict, template)
+        compiled = _TEMPLATE_CACHE.get(key)
+        if compiled is None:
+            try:
+                compiled = env.from_string(template)
+            except Exception as exc:  # noqa: BLE001
+                raise MethodBusinessError(TEMPLATE_RENDER_FAILED, f"Template render failed: {exc}")
+            _TEMPLATE_CACHE.put(key, compiled, len(template.encode("utf-8")))
         try:
-            text = env.from_string(template).render(**data)
+            text = compiled.render(**data)
         except Exception as exc:  # noqa: BLE001
             raise MethodBusinessError(TEMPLATE_RENDER_FAILED, f"Template render failed: {exc}")
-        if compact_json_bytes(text) > int(context.timeout or 1048576):
-            # use the inline budget from settings via context; approximate here
-            pass
+        if len(text.encode("utf-8")) > int(self._settings.max_inline_output_bytes):
+            raise MethodBusinessError(TEMPLATE_OUTPUT_TOO_LARGE, "Rendered template exceeds the inline output budget")
         return {"text": text}
 
 
@@ -429,10 +501,13 @@ class PythonExecMethod(BaseMethod):
 
 
 async def _run_python(settings: Any, context: MethodContext, inputs: dict, require_result: bool) -> Any:
-    import asyncio
-    base = _run_dir(settings, context)
+    base = os.path.abspath(_run_dir(settings, context))
     code = inputs["code"]
-    timeout_seconds = int(inputs.get("timeout_seconds") or 30)
+    if not isinstance(code, str) or not 1 <= len(code.encode()) <= 65536 or (require_result and "env" in inputs):
+        raise MethodBusinessError("METHOD_INPUT_INVALID", "Invalid Python inputs")
+    if compact_json_bytes(inputs.get("input")) > settings.max_inline_output_bytes:
+        raise MethodBusinessError(PAYLOAD_TOO_LARGE, "Python input exceeds inline budget")
+    timeout_seconds = inputs.get("timeout_seconds", min(30 if require_result else 300, settings.script_timeout_seconds))
     runner = f".duracron_script_{uuid.uuid4().hex}.py"
     result_file = f".duracron_result_{uuid.uuid4().hex}.json"
     runner_path = os.path.join(base, runner)
@@ -449,44 +524,35 @@ async def _run_python(settings: Any, context: MethodContext, inputs: dict, requi
         "    has_result = 'result' in dir()\n"
         "except Exception:\n"
         "    has_result = False\n"
-        f"if not has_result and {str(require_result).lower()}:\n"
+        f"if not has_result and {require_result!r}:\n"
         "    sys.exit(1)\n"
         "try:\n"
         "    out = result if has_result else None\n"
-        "    json.dumps(out)\n"
+        "    json.dumps(out, allow_nan=False)\n"
         "except Exception:\n"
         "    sys.exit(97)\n"
-        f"open(RESULT_FILE, 'w').write(json.dumps(out))\n"
+        "open(RESULT_FILE, 'x', encoding='utf-8').write(json.dumps(out, allow_nan=False, ensure_ascii=False, separators=(',', ':')))\n"
     )
     try:
         with open(runner_path, "w", encoding="utf-8") as fh:
             fh.write(runner_code)
-        python = settings.python_executable or "python"
+        python = settings.python_executable or sys.executable
         stdin_data = json.dumps({"input": inputs.get("input")}).encode("utf-8")
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                python, "-I", runner_path, cwd=base,
-                stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except FileNotFoundError:
-            raise MethodExecutionError(SCRIPT_UNAVAILABLE, "Python interpreter not available")
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data), timeout=timeout_seconds)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise MethodExecutionError(SCRIPT_TIMEOUT, "Script execution timed out")
-        stdout_s = stdout.decode("utf-8", errors="replace")
-        stderr_s = stderr.decode("utf-8", errors="replace")
-        if proc.returncode not in (0, None):
-            raise MethodExecutionError(SCRIPT_FAILED, f"Script exited with code {proc.returncode}: {stderr_s[:500]}")
+        result_data = await run_process(settings, context, [python, "-I", runner_path], base,
+                                        stdin_data, timeout_seconds, inputs.get("env", {}))
+        if result_data["exit_code"]:
+            raise MethodExecutionError(SCRIPT_FAILED, f"Script exited with code {result_data['exit_code']}")
         try:
             with open(result_path, "r", encoding="utf-8") as fh:
-                result = json.loads(fh.read())
+                encoded = fh.read(settings.max_inline_output_bytes + 1)
+                if len(encoded) > settings.max_inline_output_bytes:
+                    raise MethodBusinessError("NODE_OUTPUT_TOO_LARGE", "Python result exceeds inline budget")
+                result = json.loads(encoded)
+        except MethodBusinessError:
+            raise
         except Exception:  # noqa: BLE001
             raise MethodExecutionError(SCRIPT_FAILED, "Script did not produce a valid result")
-        return {"result": result, "stdout": stdout_s, "stderr": stderr_s, "exit_code": 0,
-                "stdout_truncated": False, "stderr_truncated": False}
+        return {"result": result, **result_data}
     finally:
         for p in (runner_path, result_path):
             try:
@@ -516,51 +582,37 @@ class ShellExecMethod(BaseMethod):
         self._settings = settings
 
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
-        import asyncio
         base = _run_dir(self._settings, context)
-        cwd = base
-        if inputs.get("cwd"):
-            cwd = _safe_relative(inputs["cwd"], base)
-            if not os.path.isdir(cwd):
-                raise MethodBusinessError(SHELL_FAILED, "cwd is not a directory")
-        command = inputs["command"]
-        timeout_seconds = int(inputs.get("timeout_seconds") or 300)
-        stdin_data = inputs.get("stdin", "")
-        if isinstance(command, str):
-            if os.name == "nt":
-                shell_cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
-                use_shell = False
-            else:
-                shell_cmd = command
-                use_shell = True
+        if "cwd" in inputs:
+            try:
+                cwd = _safe_relative(inputs["cwd"], base)
+            except MethodBusinessError as exc:
+                raise MethodBusinessError(SHELL_FAILED, "Invalid cwd") from exc
         else:
-            shell_cmd = list(command)
-            use_shell = False
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *shell_cmd, cwd=cwd, stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, shell=use_shell,
-            )
-        except FileNotFoundError:
-            raise MethodExecutionError(SCRIPT_UNAVAILABLE, "Shell executable not available")
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(stdin_data.encode("utf-8")), timeout=timeout_seconds)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise MethodExecutionError(SCRIPT_TIMEOUT, "Shell command timed out")
-        exit_code = proc.returncode or 0
-        allow_nonzero = bool(inputs.get("allow_nonzero", False))
-        if exit_code != 0 and not allow_nonzero:
-            raise MethodBusinessError(SHELL_FAILED, f"Command exited with code {exit_code}: {stderr.decode('utf-8', errors='replace')[:300]}")
-        return {"exit_code": exit_code, "stdout": stdout.decode("utf-8", errors="replace"),
-                "stderr": stderr.decode("utf-8", errors="replace"),
-                "stdout_truncated": False, "stderr_truncated": False, "timed_out": False}
+            cwd = base
+        if not os.path.isdir(cwd):
+            raise MethodBusinessError(SHELL_FAILED, "cwd is not a directory")
+        command = inputs["command"]
+        if isinstance(command, str) and 1 <= len(command.encode()) <= 65536:
+            argv = ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command]
+                    if os.name == "nt" else ["/bin/sh", "-c", command])
+        elif isinstance(command, list) and 1 <= len(command) <= 256 and all(
+                isinstance(arg, str) and arg for arg in command):
+            argv = command
+        else:
+            raise MethodBusinessError("METHOD_INPUT_INVALID", "Invalid command")
+        timeout = inputs.get("timeout_seconds", min(300, self._settings.script_timeout_seconds))
+        result = await run_process(self._settings, context, argv, cwd, inputs.get("stdin", "").encode(),
+                                   timeout, inputs.get("env", {}))
+        if result["exit_code"] and not inputs.get("allow_nonzero", False):
+            raise MethodBusinessError(SHELL_FAILED, f"Command exited with code {result['exit_code']}")
+        return {**result, "timed_out": False}
 
 
 def build_core_methods(settings: Any) -> list[BaseMethod]:
     methods: list[BaseMethod] = [
         JsonSchemaValidateMethod(),
-        TemplateRenderMethod(),
+        TemplateRenderMethod(settings),
         Base64Method(),
         HashMethod(),
         HmacSignMethod(),

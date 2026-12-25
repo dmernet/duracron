@@ -209,6 +209,23 @@ class FlowEngine:
                 state["terminal"] = {"status": "failed", "error": err, "output": None}
                 return
 
+            if defn.settings.get("expression_language") == "dc1":
+                from app.functions.registry import frozen_value
+                clock = defn.settings.get("expression_clock", "run_start")
+                instant = run_ctx.get(clock)
+                if clock == "node_start":
+                    # The token path includes the branch and iteration; retries keep the same entry.
+                    identity = (token_id, tuple(token["scope_path"]), nid)
+                    starts = state.setdefault("node_starts", {})
+                    key = repr(identity)
+                    if key not in starts:
+                        starts[key] = frozen_value((state["run_id"], identity), hooks.now)
+                    instant = starts[key]
+                if instant is None:
+                    raise EngineError("EXPRESSION_VALUE_INVALID", "Missing expression clock context")
+                run_ctx = {**run_ctx, "dc1": {**defn.settings, "_bindings": run_ctx.get("bindings", {})},
+                           "instant": instant}
+
             if ntype == "start":
                 self._record(defn, state, token, node, "success", hooks, input={}, output={}, started=True, completed=True)
                 set_node_result(scope, nid, "success", output={})
@@ -235,7 +252,7 @@ class FlowEngine:
                     token["latent_failures"] = []
                 token["last_node_id"] = nid
                 token["last_output"] = out
-                token["next_node_id"] = defn.out_target(nid, out["port"])
+                self._route(token,defn,nid,out["port"])
                 continue
 
             if ntype == "condition.case":
@@ -252,11 +269,15 @@ class FlowEngine:
                     token["latent_failures"] = []
                 token["last_node_id"] = nid
                 token["last_output"] = out
-                token["next_node_id"] = defn.out_target(nid, matched)
+                self._route(token,defn,nid,matched)
                 continue
 
             if ntype == "loop":
-                self._handle_loop(defn, state, token, node, hooks, run_ctx, scope)
+                try:
+                    self._handle_loop(defn, state, token, node, hooks, run_ctx, scope)
+                except EngineError as exc:
+                    self._propagate_failure(defn,state,token,exc.to_dict(),hooks,run_ctx)
+                    return
                 if token["status"] != "active" or not token.get("next_node_id"):
                     return
                 continue
@@ -298,6 +319,10 @@ class FlowEngine:
                 self._handle_subflow(defn, state, token, node, hooks, run_ctx, scope)
                 return
 
+            if state.get("skip_live_suffix") and ntype=="method":
+                self._record(defn,state,token,node,"skipped",hooks,input={},output=None,started=False,completed=True)
+                token["next_node_id"]=defn.out_target(nid)
+                continue
             if ntype in ("method", "response"):
                 self._handle_leaf(defn, state, token, node, hooks, run_ctx, scope)
                 return
@@ -307,10 +332,18 @@ class FlowEngine:
     # ------------------------------------------------------------------
     # control nodes
     # ------------------------------------------------------------------
+    @staticmethod
+    def _route(token,defn,nid,port):
+        edge=defn.out_edges[(nid,port)]
+        token["next_node_id"]=edge["target"]
+        if edge["target_port"] in ("body_return","continue","break"):
+            token["pending_return"]=edge["target_port"]
+
     def _handle_loop(self, defn, state, token, node, hooks, run_ctx, scope) -> None:
         nid = node["node_id"]
         cfg = node.get("config") or {}
         if token.get("pending_return"):
+            control=token["pending_return"]
             token["pending_return"] = False
             loop_scope_id = token["scope_path"][-2]
             iter_scope_id = token["scope_path"][-1]
@@ -322,17 +355,39 @@ class FlowEngine:
             for k, e in (iter_scope.get("node_errors") or {}).items():
                 nodes_summary.setdefault(k, {"status": iter_scope["node_status"].get(k)})["error"] = e
             summary = {"index": iter_scope["index"], "item": iter_scope.get("item"), "nodes": nodes_summary}
-            loop_scope["iterations"].append(summary)
-            loop_scope["items"].append(token.get("last_output"))
-            token["scope_path"] = loop_scope["parent_path"][:]
-            if loop_scope["index"] + 1 >= len(loop_scope["collection"]):
-                out = {"items": loop_scope["items"], "count": len(loop_scope["items"]), "iterations": loop_scope["iterations"]}
+            if cfg.get("collect",True):
+                loop_scope["iterations"].append(summary)
+                loop_scope["items"].append(token.get("last_output"))
+            count=loop_scope["index"]+1
+            root=build_context_root(state,token,run_ctx)
+            updated=loop_scope.get("state",{})
+            if control!="break" and cfg.get("update_state"):
+                updated={**updated,**resolve_value(cfg["update_state"],root)}
+            reason="break" if control=="break" else None
+            if not reason and cfg["mode"]=="for_each":
+                if count>=len(loop_scope["collection"]):
+                    reason="exhausted"
+            elif not reason:
+                root=build_context_root(state,{"scope_path":loop_scope["parent_path"]},run_ctx)
+                root["loop"]={"index":count,"state":updated}
+                if not evaluate_expression(cfg["condition"],root):
+                    reason="condition_false"
+                elif count>=loop_scope["limit"]:
+                    raise EngineError(LOOP_LIMIT_EXCEEDED,"Conditional loop reached its limit")
+            loop_scope.update(state=updated, count=count, phase="done" if reason else "body")
+            token["scope_path"]=loop_scope["parent_path"][:]
+            if not cfg.get("collect",True):
+                del state["scopes"][iter_scope_id]
+            if reason:
+                out={"items":loop_scope["items"],"count":count,"iterations":loop_scope["iterations"]}
+                if loop_scope.get("extended"):
+                    out.update(state=updated,exit_reason=reason)
                 hooks.update_execution(loop_scope["execution_id"], status="success", output=out, completed_at=hooks.now())
                 parent_scope = self._current_scope(state, token)
                 set_node_result(parent_scope, nid, "success", output=out)
                 token["last_node_id"] = nid
                 token["last_output"] = out
-                token["next_node_id"] = loop_scope["done_target"]
+                self._route(token,defn,nid,"done")
                 return
             self._start_loop_iteration(state, loop_scope)
             token["next_node_id"] = loop_scope["body_entry"]
@@ -341,7 +396,17 @@ class FlowEngine:
         # fresh loop entry
         try:
             root = build_context_root(state, token, run_ctx)
-            collection = resolve_value(cfg.get("collection"), root)
+            conditional=cfg["mode"]!="for_each"
+            initial=resolve_value(cfg.get("initial_state",{}),root)
+            if not isinstance(initial,dict) or not cfg.get("update_state",{}).keys()<=initial.keys():
+                raise EngineError(EXPRESSION_TYPE_ERROR,"Invalid initial loop state")
+            extended=conditional or bool(set(cfg)&{"collect","initial_state","update_state"}) or any(
+                e["target"]==nid and e["target_port"] in ("break","continue") for e in defn.edges)
+            collection=[] if conditional else resolve_value(cfg["collection"],root)
+            enter=bool(collection) or conditional
+            if cfg["mode"]=="while":
+                root["loop"]={"index":0,"state":initial}
+                enter=evaluate_expression(cfg["condition"],root)
         except EngineError as exc:
             self._control_failure(defn, state, token, node, exc.to_dict(), hooks, run_ctx)
             return
@@ -375,6 +440,8 @@ class FlowEngine:
             "node_id": nid,
             "parent_path": token["scope_path"][:],
             "collection": collection,
+            "conditional":conditional,"limit":effective_max,"state":initial,"extended":extended,
+            "mode": cfg["mode"], "phase": "body" if enter else "done", "count": 0,
             "items": [],
             "iterations": [],
             "index": -1,
@@ -388,13 +455,15 @@ class FlowEngine:
             "seq": seq,
         }
         state["scopes"][loop_scope_id] = loop_scope
-        if not collection:
+        if not enter:
             out = {"items": [], "count": 0, "iterations": []}
+            if extended:
+                out.update(state=initial,exit_reason="condition_false" if conditional else "exhausted")
             hooks.update_execution(eid, status="success", output=out, completed_at=hooks.now())
             set_node_result(scope, nid, "success", output=out)
             token["last_node_id"] = nid
             token["last_output"] = out
-            token["next_node_id"] = loop_scope["done_target"]
+            self._route(token,defn,nid,"done")
             return
         self._start_loop_iteration(state, loop_scope)
         token["next_node_id"] = loop_scope["body_entry"]
@@ -408,7 +477,7 @@ class FlowEngine:
             "scope_id": iter_id,
             "loop_scope_id": loop_scope["scope_id"],
             "index": idx,
-            "item": loop_scope["collection"][idx],
+            "item": None if loop_scope.get("conditional") else loop_scope["collection"][idx],
             "node_outputs": {},
             "node_errors": {},
             "node_status": {},
@@ -621,8 +690,13 @@ class FlowEngine:
             root = build_context_root(state, token, run_ctx)
             if ntype == "method":
                 node_input = resolve_value(cfg.get("inputs") or {}, root)
+                if "_dc1" in root:
+                    from app.functions.language import check_materialized
+                    check_materialized(cfg.get("inputs") or {},node_input)
                 if not isinstance(node_input, dict):
                     raise EngineError(EXPRESSION_TYPE_ERROR, "method inputs must resolve to an object")
+            elif "body_mode" in cfg:
+                node_input = resolve_value(cfg, root)
             else:
                 sc = resolve_value(cfg.get("status_code", 200), root)
                 headers = resolve_value(cfg.get("headers") if cfg.get("headers") is not None else {"Content-Type": "application/json"}, root)
@@ -666,8 +740,9 @@ class FlowEngine:
         token["waiting_execution_id"] = None
         token["current_execution_id"] = None
         if skipped:
-            set_node_result(scope, node_id, "skipped", error=skipped_error or {})
-            token["last_output"] = None
+            set_node_result(scope, node_id, "skipped", output=output if output is not None else _UNSET,
+                            error=skipped_error or {})
+            token["last_output"] = output
         else:
             set_node_result(scope, node_id, "success", output=output)
             token["last_output"] = output
@@ -734,8 +809,8 @@ class FlowEngine:
                 return
         token["status"] = "active"
         token["next_node_id"] = target
-        if tport == "body_return":
-            token["pending_return"] = True
+        if tport in ("body_return","break","continue"):
+            token["pending_return"] = tport
         self.advance(defn, state, token["token_id"], hooks, run_ctx)
 
     # ------------------------------------------------------------------

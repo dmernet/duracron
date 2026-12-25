@@ -47,6 +47,73 @@ function renderRawResponseHtml(entry) {
 /* ================================================================== */
 /* Webhook tester                                                      */
 /* ================================================================== */
+function liveReader(panel,tab){
+  let controller,requestInfo,preview=[],cursor=0,bytes=0,dropped=false;
+  const state={mode:'auto',reading:false,
+    dispose(){controller?.abort();requestInfo=null;},
+    stop(){controller?.abort();},
+    async resume(headers){
+      if(!requestInfo||state.reading)return;
+      const result=await request('GET','/webhook-streams/'+encodeURIComponent(requestInfo.id),{
+        custom:true,auth:false,log:false,headers:{...headers,'Last-Event-ID':String(cursor),
+        'X-DuraCron-Resume-Token':requestInfo.token},live:{...state,resume:true}});
+      if(!result.live)panel.textContent='Resume HTTP '+result.status;
+      if([204,410].includes(result.status))requestInfo=null;
+    },
+    async consume(resp,mode,token,ctrl,elapsed){
+      controller=ctrl;
+      state.reading=true;
+      const sse=mode==='sse',decoder=new TextDecoder(),reader=resp.body.getReader();
+      const binary=!sse && !resp.headers.get('content-type')?.startsWith('text/');
+      if(token || !sse){
+        requestInfo=token?{id:resp.headers.get('x-duracron-stream-id'),token}:null;
+        preview=[];cursor=bytes=0;dropped=false;
+      }
+      let first=null,partial='',hex=[],status='Live';
+      const start=performance.now();
+      function paint(){
+        panel.textContent=mode.toUpperCase()+' · '+status+' · headers '+Math.round(elapsed)+' ms · first data '+(first??'-')+' ms · '+bytes+' bytes · last ID '+cursor+'\n'+(dropped?'Earlier preview omitted\n':'')+preview.join(sse?'\n':'');
+        panel.style.whiteSpace='pre-wrap';panel.style.overflowWrap='anywhere';
+      }
+      function add(value){
+        first??=Math.round(elapsed+performance.now()-start);
+        preview.push(value);
+        while(preview.length>200||new TextEncoder().encode(preview.join(sse?'\n':'')).length>262144){preview.shift();dropped=true;}
+      }
+      paint();
+      try{
+        while(true){
+          const {value,done}=await reader.read();
+          if(done)break;
+          bytes+=value.byteLength;
+          if(sse){
+            partial=(partial+decoder.decode(value,{stream:true})).replaceAll('\r\n','\n');
+            let end;
+            while((end=partial.indexOf('\n\n'))>=0){
+              const frame=partial.slice(0,end);partial=partial.slice(end+2);
+              if(frame.startsWith(':'))continue;
+              const id=Number(/^id: (\d+)$/m.exec(frame)?.[1]);
+              if(!id||id<=cursor)continue;
+              const event=/^event: (.+)$/m.exec(frame)?.[1];
+              const data=JSON.parse(/^data: (.+)$/m.exec(frame)?.[1]);
+              add(id+' '+event+' '+JSON.stringify(data));cursor=id;
+              if(['done','stream_error'].includes(event)){requestInfo=null;status=event==='done'?'Closed':'Error';}
+            }
+            if(partial.length>262144)throw Error('Oversized event');
+          }else if(binary){
+            hex.push(...value.subarray(0,64-hex.length));preview=[];
+            add(hex.map(v=>v.toString(16).padStart(2,'0')).join(' '));
+          }else add(decoder.decode(value,{stream:true}));
+          paint();
+        }
+        if(status==='Live')status=requestInfo?'Detached':'Closed';
+      }catch(e){status=ctrl.signal.aborted?'Stopped':'Error';}
+      finally{if(status==='Error')await reader.cancel().catch(()=>{});state.reading=false;reader.releaseLock();paint();}
+    }
+  };
+  tab.live=state;
+  return state;
+}
 function viewWebhooks(root) {
   if (!state.connected) { renderNotConnected(root, 'Webhooks', 'Select or enter a webhook path, send requests, and inspect immediate responses and the linked Run.'); return; }
   root.innerHTML = `
@@ -96,6 +163,9 @@ function viewWebhooks(root) {
             </div>
             <div id="whReqMsg" class="editor-msg"></div>
             <div class="modal-actions" style="margin-top:12px">
+              <select class="select sm" id="whMode"><option value="auto">Auto</option><option value="stream">Raw</option><option value="sse">SSE</option></select>
+              <button class="btn ghost" type="button" id="whStop">Stop reading</button>
+              <button class="btn ghost" type="button" id="whResume">Resume SSE</button>
               <button class="btn ghost" id="whResetBtn" type="button">Clear Response</button>
               <button class="btn primary" id="whSendBtn" type="button">${icon('send', 14)} Send Webhook</button>
             </div>
@@ -121,6 +191,11 @@ function viewWebhooks(root) {
   const idemInput = $('#whIdem', root);
   const msgEl = $('#whReqMsg', root);
   const responseEl = $('#whResponse', root);
+  const live=liveReader(responseEl,wb.active);
+  $('#whStop',root).onclick=()=>{if(live.reading&&confirm('Stop reading? This detaches SSE or cancels raw output.'))live.stop();};
+  $('#whResume',root).onclick=()=>{
+    try{live.resume(JSON.parse(headersInput.value||'{}'));}catch(e){toast('Check request headers','warn');}
+  };
   const historyEl = $('#whHistory', root);
   let routes = [];
   let lastAutoBody = bodyInput.value;
@@ -267,7 +342,9 @@ function viewWebhooks(root) {
     const started = Date.now();
     let res;
     try {
+      live.mode=$('#whMode',root).value;
       res = await request(methodSel.value, path, {
+        live,
         custom:true,auth: false, headers, body: hasBody ? bodyText : undefined, rawBody: true,
         timeout: 65000, logLabel: `${methodSel.value} ${path}`
       });
@@ -275,6 +352,7 @@ function viewWebhooks(root) {
       sendBtn.disabled = false;
       sendBtn.innerHTML = `${icon('send', 14)} Send Webhook`;
     }
+    if(res.live)return;
     let linkedRunId = null;
     let linkedRunStatus = null;
     let linkedRouteId = null;

@@ -81,14 +81,26 @@ class ArtifactService:
         except FileNotFoundError:
             pass
 
-    def purge_expired(self, artifact_id: str) -> None:
-        # The expired row is a durable retry marker until unlink succeeds.
+    @staticmethod
+    def _queue_unlink_tx(conn, artifact_id):
+        conn.execute(text("INSERT INTO artifact_unlinks(artifact_id,created_at) VALUES (:id,:now)"
+                          " ON CONFLICT(artifact_id) DO NOTHING"), {"id": artifact_id, "now": now_ts()})
+
+    def _unlink_pending(self, artifact_id):
+        if not ARTIFACT_ID_RE.fullmatch(artifact_id):
+            raise EngineError(ARTIFACT_INVALID, "Invalid stored artifact identity")
+        self.remove_file(artifact_id)
         with self.db.transaction() as conn:
-            params = {"id": artifact_id, "now": now_ts()}
-            removed = conn.execute(text(
-                "DELETE FROM artifacts WHERE artifact_id=:id AND expires_at<=:now"), params)
-            if removed.rowcount:
-                self.remove_file(artifact_id)
+            conn.execute(text("DELETE FROM artifact_unlinks WHERE artifact_id=:id"), {"id": artifact_id})
+
+    def purge_expired(self, artifact_id: str) -> None:
+        with self.db.transaction() as conn:
+            removed = conn.execute(text("DELETE FROM artifacts WHERE artifact_id=:id AND expires_at<=:now"),
+                                   {"id": artifact_id, "now": now_ts()})
+            if not removed.rowcount:
+                return
+            self._queue_unlink_tx(conn, artifact_id)
+        self._unlink_pending(artifact_id)
 
     # ------------------------------------------------------------------
     # store / read
@@ -117,16 +129,32 @@ class ArtifactService:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
+        return self._publish(artifact_id,name,content_type,len(data),digest,expires_at,run_id,node_id,created_by,now)
+
+    def open_reader(self,run_id,artifact_id):
+        meta=self.get_meta(artifact_id)
+        if not run_id or meta["run_id"]!=run_id:
+            raise EngineError(ARTIFACT_NOT_FOUND,"Unavailable artifact")
+        return open(self._file_path(artifact_id),"rb")
+
+    def stage(self,run_id,node_id,name,content_type):
+        return StagedArtifact(self,run_id,node_id,_validate_name(name),_validate_content_type(content_type))
+
+    def _publish(self,artifact_id,name,content_type,size,digest,expires_at,run_id,node_id,created_by,now, *, verify_run=False):
+        tmp_path=self._file_path(artifact_id+".tmp")
+        final_path=self._file_path(artifact_id)
         os.replace(tmp_path, final_path)
         try:
             with self.db.transaction() as conn:
+                if verify_run and run_id and not conn.scalar(text("SELECT 1 FROM runs WHERE run_id=:rid"), {"rid": run_id}):
+                    raise EngineError(ARTIFACT_INVALID, "Unknown run_id", details=[{"field": "run_id"}])
                 conn.execute(
                     text(
                         "INSERT INTO artifacts (artifact_id, name, content_type, size_bytes, sha256,"
                         " storage_relpath, run_id, node_id, expires_at, created_by, created_at)"
                         " VALUES (:id, :name, :ct, :size, :sha, :rel, :rid, :nid, :exp, :by, :now)"
                     ),
-                    {"id": artifact_id, "name": name, "ct": content_type, "size": len(data),
+                    {"id": artifact_id, "name": name, "ct": content_type, "size": size,
                      "sha": digest, "rel": artifact_id, "rid": run_id, "nid": node_id,
                      "exp": expires_at, "by": created_by, "now": now},
                 )
@@ -138,7 +166,7 @@ class ArtifactService:
             raise
         return _descriptor({
             "artifact_id": artifact_id, "name": name, "content_type": content_type,
-            "size_bytes": len(data), "sha256": digest, "expires_at": expires_at,
+            "size_bytes": size, "sha256": digest, "expires_at": expires_at,
         })
 
     def _get_row(self, conn: Any, artifact_id: str) -> Optional[dict]:
@@ -216,11 +244,10 @@ class ArtifactService:
                 raise EngineError(ARTIFACT_NOT_FOUND, f"Artifact not found: {artifact_id}",
                                   details=[{"artifact_id": artifact_id}])
             conn.execute(text("DELETE FROM artifacts WHERE artifact_id=:id"), {"id": artifact_id})
+            self._queue_unlink_tx(conn, artifact_id)
             record_audit(conn, actor, request_id, "ARTIFACT_DELETE", "artifact", artifact_id)
         try:
-            os.remove(self._file_path(artifact_id))
-        except FileNotFoundError:
-            pass
+            self._unlink_pending(artifact_id)
         except OSError:
             logger.exception("Cannot remove artifact %s", artifact_id)
         return {"artifact_id": artifact_id, "deleted": True}
@@ -229,10 +256,18 @@ class ArtifactService:
         """Delete expired artifacts (rows + files). Returns number removed."""
         now = now_ts()
         with self.db.read() as conn:
+            pending = conn.scalars(text(
+                "SELECT artifact_id FROM artifact_unlinks ORDER BY created_at LIMIT 100")).all()
             rows = conn.execute(
-                text("SELECT artifact_id FROM artifacts WHERE expires_at <= :now"), {"now": now}
+                text("SELECT artifact_id FROM artifacts WHERE expires_at <= :now ORDER BY expires_at LIMIT 100"), {"now": now}
             ).fetchall()
         removed = 0
+        for artifact_id in pending:
+            try:
+                self._unlink_pending(artifact_id)
+                removed += 1
+            except OSError:
+                logger.exception("Cannot remove artifact %s", artifact_id)
         for r in rows:
             artifact_id = r._mapping["artifact_id"]
             try:
@@ -241,3 +276,122 @@ class ArtifactService:
             except Exception:  # noqa: BLE001
                 logger.exception("artifact sweep failed for %s", artifact_id)
         return removed
+
+
+class StagedArtifact:
+    def __init__(self, service, run, node, name, mime):
+        self.service, self.run, self.node, self.name, self.mime = service, run, node, name, mime
+        self.id = _new_artifact_id()
+        self.path = service._file_path(self.id + ".tmp")
+        self.file = open(self.path, "xb")
+        self.hash = hashlib.sha256()
+
+    def write(self, data):
+        if self.file.tell() + len(data) > self.service.settings.artifact_max_bytes:
+            raise EngineError(ARTIFACT_TOO_LARGE, "Artifact limit exceeded")
+        self.file.write(data)
+        self.hash.update(data)
+
+    def abort(self):
+        self.file.close()
+        try:
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+
+    def finish(self, *, ttl_seconds=None, actor=None, verify_run=False):
+        size = self.file.tell()
+        self.file.flush()
+        os.fsync(self.file.fileno())
+        self.file.close()
+        now = now_ts()
+        return self.service._publish(
+            self.id,
+            self.name,
+            self.mime,
+            size,
+            self.hash.hexdigest(),
+            now + (ttl_seconds or self.service.settings.artifact_ttl_seconds),
+            self.run,
+            self.node,
+            actor,
+            now, verify_run=verify_run,
+        )
+
+
+class AttemptArtifacts:
+    """Bind transfer handles to the lifetime of a single fenced Method invocation."""
+
+    def __init__(self, service, run, node, cancelled):
+        from threading import RLock
+
+        self._service, self._run, self._node = service, run, node
+        self._cancelled = cancelled
+        self._closed = False
+        self._cleanup = []
+        self._lock = RLock()
+
+    def check(self):
+        from app.methods.base import MethodCancelled
+
+        if self._closed or self._cancelled():
+            raise MethodCancelled()
+
+    def reader(self, aid):
+        with self._lock:
+            self.check()
+            file = self._service.open_reader(self._run, aid)
+            self._cleanup.append(file.close)
+            return TransferReader(file, self.check)
+
+    def stage(self, name, mime):
+        from types import SimpleNamespace
+
+        with self._lock:
+            self.check()
+            output = self._service.stage(self._run, self._node, name, mime)
+            self._cleanup.append(output.abort)
+
+        def invoke(method, *args):
+            with self._lock:
+                self.check()
+                return method(*args)
+
+        return SimpleNamespace(
+            write=lambda data: invoke(output.write, data),
+            finish=lambda: invoke(output.finish),
+            abort=output.abort,
+        )
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            for close in self._cleanup:
+                close()
+            self._cleanup.clear()
+
+
+class TransferReader:
+    def __init__(self, file, check):
+        self._file, self._check = file, check
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        self._file.close()
+
+    def seek(self, offset, whence=0):
+        self._check()
+        return self._file.seek(offset, whence)
+
+    def tell(self):
+        self._check()
+        return self._file.tell()
+
+    def read(self, size=65536):
+        self._check()
+        return self._file.read(min(size, 65536) if size >= 0 else 65536)

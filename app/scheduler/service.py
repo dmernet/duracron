@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
 from app.core.config import Settings
+from app.scheduler.occurrence import Occurrence
 from app.core.errors import (
     CONCURRENCY_LIMIT_EXCEEDED,
     SCHEDULE_INVALID,
@@ -352,19 +353,22 @@ class ScheduleService:
     # scheduler logic
     # ------------------------------------------------------------------
     def _due_and_next(self, cron_expression: str, tz_name: str, scheduled_ts: float, now: float) -> tuple[list[float], float]:
-        due: list[float] = []
-        ts = float(scheduled_ts)
-        guard = 0
-        while ts <= now and guard < 1000:
-            guard += 1
-            due.append(ts)
-            nxt = compute_next_fire(cron_expression, tz_name, ts)
-            if nxt <= ts:
-                nxt = ts + 1.0
-            ts = nxt
-        if not due:
-            ts = compute_next_fire(cron_expression, tz_name, max(now, scheduled_ts))
-        return due, ts
+        """Return the first and last due instants, independent of outage length."""
+        from croniter import croniter
+
+        if scheduled_ts > now:
+            return [], scheduled_ts
+        successor = compute_next_fire(cron_expression, tz_name, scheduled_ts)
+        if successor <= scheduled_ts:
+            raise ValueError("Cron did not advance")
+        if successor > now:
+            return [scheduled_ts], successor
+        following = compute_next_fire(cron_expression, tz_name, now)
+        base = datetime.fromtimestamp(following, tz=_tz(tz_name))
+        latest = croniter(cron_expression, base).get_prev(datetime).timestamp()
+        if not successor <= latest <= now < following:
+            raise ValueError("Inconsistent cron occurrence boundaries")
+        return [scheduled_ts, latest], following
 
     def _has_active_run(self, schedule_id: str) -> bool:
         with self.db.read() as conn:
@@ -461,11 +465,14 @@ class ScheduleService:
                     skipped_reason = "overlap_skip"
                 result: dict[str, Any] = {"schedule_id": sid, "scheduled_time": fire_ts,
                                           "skipped_reason": skipped_reason}
-                if queue_paused:
-                    # skip firing, advance next_fire_at, record scheduler event
-                    self._skip_for_queue_pause(sid, scheduled_ts, next_ts, now)
-                    fired.append({"schedule_id": sid, "scheduled_time": fire_ts,
-                                  "skipped_reason": "queue_paused"})
+                occurrence = Occurrence(sid, sm["revision"], scheduled_ts, fire_ts, next_ts, now)
+                if queue_paused or fire_ts is None:
+                    with self.db.transaction() as conn:
+                        skipped = occurrence.advance(conn, require_pause=queue_paused)
+                    if skipped in ("stale", "scheduler_paused"):
+                        continue
+                    result["skipped_reason"] = skipped or skipped_reason
+                    fired.append(result)
                     continue
                 if fire_ts is not None:
                     input_data = json_loads(sm.get("input_json"), {}) or {}
@@ -480,8 +487,12 @@ class ScheduleService:
                             idempotency_scope="schedule",
                             idempotency_key=f"{sid}:{int(fire_ts)}",
                             request_hash=request_hash,
-                            enforce_concurrency_limit=True,
+                            enforce_concurrency_limit=True, occurrence=occurrence,
                         )
+                        if res.get("skipped_reason"):
+                            if res["skipped_reason"] == "queue_paused":
+                                fired.append({**result, "skipped_reason": "queue_paused"})
+                            continue
                         result["run_id"] = (res.get("run") or {}).get("run_id")
                         result["duplicate"] = bool(res.get("duplicate"))
                         fired.append(result)
@@ -499,33 +510,10 @@ class ScheduleService:
                         if code != CONCURRENCY_LIMIT_EXCEEDED:
                             fired.append(result)
                         continue
-                else:
-                    fired.append(result)
-                with self.db.transaction() as conn:
-                    conn.execute(
-                        text(
-                            "UPDATE schedules SET next_fire_at=:nf, last_fire_at=:lf, updated_at=:now"
-                            " WHERE schedule_id=:sid AND next_fire_at=:old AND enabled=1"
-                        ),
-                        {"nf": next_ts, "lf": now, "now": now, "sid": sid, "old": scheduled_ts},
-                    )
                 logger.info("schedule tick %s", kv(result))
             except Exception:  # noqa: BLE001
                 logger.exception("schedule %s tick failed", sid)
         return fired
-
-    def _skip_for_queue_pause(self, sid: str, scheduled_ts: float, next_ts: float, now: float) -> None:
-        with self.db.transaction() as conn:
-            conn.execute(
-                text("UPDATE schedules SET next_fire_at=:nf, updated_at=:now"
-                     " WHERE schedule_id=:sid AND next_fire_at=:old AND enabled=1"),
-                {"nf": next_ts, "now": now, "sid": sid, "old": scheduled_ts},
-            )
-            conn.execute(
-                text("INSERT INTO scheduler_events (schedule_id, event_type, detail_json, created_at)"
-                     " VALUES (:sid, 'SCHEDULE_SKIPPED_QUEUE_PAUSED', :d, :now)"),
-                {"sid": sid, "d": json_dumps({"scheduled_fire_at": int(scheduled_ts)}), "now": now},
-            )
 
     # ------------------------------------------------------------------
     # async loop

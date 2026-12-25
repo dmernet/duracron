@@ -37,6 +37,34 @@ A job claim, node attempt, Run transition and claim event share one write transa
 
 Workers and node tests share invoke_plugin. An immutable four-part reference identifies the provider and method. The invocation carries JSON data, a fresh ID per attempt and the existing logical idempotency key. A separate host binds logging, cancellation, secrets and artifacts. The registry stores no plugin code. Recovery resolves frozen providers before entering a write transaction. Node tests bypass the durable queue.
 
+### Supported adapters and compatibility matrix
+
+The engine composes one `ExecutionBackend` (`BuiltinExecutionBackend`) in `Engine`. The declared contract in `app/execution/interface.py` covers everything the durable execution path calls; anything outside it is built-in only.
+
+| Caller | Minimum responsibility | Negative test |
+| --- | --- | --- |
+| Worker and Run operations | `submit_run`, `claim_job`, `renew_lease`, `commit_leaf_success`, `commit_leaf_failure`, `commit_leaf_wait`, `interrupt_execution`, `is_execution_cancelled`, `deliver_signal`, `save_checkpoint`, `recover_run`, `recover_due`, `recover_all`, `timeout_due_runs`, `cancel_run`, `resume_run`, `get_run_status`, `get_execution_state`, `get_response`, `commit_default_timeout_response`, `commit_custom_default_response`, `node_test_slot` | A stale completion after lease replacement cannot mutate state. A substitute implementing only the declared methods works with `RunService` and a spy fails on undeclared access. |
+| Live HTTP | One optional `StreamCapability` adapter (`attach`, `release`, `replay`, `expiry` via `open`/`finish`/`metadata`/`attach`/`sweep`/`drain`). Admission checks the capability before creating a Run when a response node uses `stream` or `sse`. | Reject incompatible configuration with `STREAMING_UNSUPPORTED` (409) before admitting a live Run. Ordinary execution never dereferences `backend.streams`. |
+| Business imports | `BusinessDataAccess` keeps `query` and `execute` for ordinary callers. `PlanCoordinator` requires the optional business-plan capability (`plan_changes`, `apply_changes`, `transaction`, `lookup_receipt`, `identity`) and checks it at selection. | A query/execute-only adapter returns `BUSINESS_BUNDLE_UNSUPPORTED` (409) before creating an operation or touching either database. |
+
+Provider factories are limited to `DatabaseBackend`, `BusinessDataAccess`, `PluginExecutionBackend` and `RateLimitBackend`; runtime configuration cannot inject arbitrary implementations. External orchestration, public routes, authentication and application-specific transformations stay in the host or a plugin.
+
+### Stream lifecycle and ownership
+
+`StreamService` owns live HTTP sessions and is reachable only through the built-in backend. `open` records the session, byte/event counters and budget in the same transaction that commits the response node. Writers reserve raw queue capacity before persistence; bytes become readable only after the SQL commit, and a rollback releases the reservation. SSE and raw streams use `expires_at` plus a bounded purge that sets `payload_purged_at`; expired OPEN sessions are finalized through the backend terminal path (`StreamService.sweep` calls `_expire_stream_tx`) so Run, job, node, checkpoint, events, deliveries and stream finish share one transaction. `drain` stops accepting new subscribers at shutdown and lets in-flight attachments finish. The raw queue lifetime is process-local; durable replay comes from the stored chunks.
+
+### Business plan recovery
+
+`PlanCoordinator` freezes options, actor, package and plan digests before applying. Preview and apply share `BusinessPlans` validation; apply recomputes the decision under the metadata writer and records a `bundle_operations` phase (`PREPARED`, `RECOVERY_REQUIRED`, `COMPLETED`). Business changes and the `dc_bundle_receipts` row commit together in the business store, never while holding the metadata writer. On startup `recover()` resolves pending operations: a committed receipt finalizes metadata only with the existing operation identity, a missing receipt leaves the operation recoverable, and a mismatched digest retains a diagnostic state for reconciliation.
+
+### Startup order
+
+`Engine.startup()` verifies the secret store, reconciles unfinished package moves, loads enabled plugins, recovers pending business imports, sweeps expired streams, runs startup recovery, then starts workers, periodic recovery, the scheduler and the maintenance task group. Shutdown stops maintenance and new claims first, drains streams, stops workers with a bounded grace period, unloads plugins and only then closes storage adapters.
+
+### Terminal write ownership
+
+Run completion, cancellation, timeout and stream expiry all write terminal state through the built-in backend's guarded transaction helpers. Services pass the owning connection into helpers and never nest `db.transaction()`; only the outer owner commits. The same transaction writes Run, job, node, checkpoint, events, notification deliveries and stream finish state.
+
 ## 2. Core Data Model
 
 | Group | Tables | Description |
@@ -53,7 +81,7 @@ Workers and node tests share invoke_plugin. An immutable four-part reference ide
 | | `schedules` | Cron expression, timezone, policies, `last_fire_at`, `next_fire_at` |
 | | `idempotency_keys` | Unique `(scope, key)`: request fingerprint `request_hash`, associated `run_id`, first committed HTTP response (status/headers/body) |
 
-Table definitions live in `app/storage/models/__init__.py`; Alembic revisions `0001_initial` and `0002_supplements_05_18` define the migration sequence. `Database.create_all()` idempotently ensures tables exist when constructing `Engine`, while the container entrypoint runs `alembic upgrade head` first.
+Table definitions live in `app/storage/models/__init__.py`; Alembic revisions `0001_initial` through `0008_package_moves` define the migration sequence. `Database.create_all()` idempotently ensures tables exist when constructing `Engine`, while the container entrypoint runs `alembic upgrade head` first.
 
 ## 3. Execution and Atomic Commits
 

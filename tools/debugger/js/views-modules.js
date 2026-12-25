@@ -83,6 +83,7 @@ function viewMethods(root) {
         <p class="page-sub">Global Method Registry: built-in methods (provider <code>core@1.0.0</code>) and plugin methods. Disabling or uninstalling a plugin marks its methods <code>disabled</code>.</p>
       </div>
       <div class="page-actions">
+        <button class="btn" id="functionsShow" type="button">Functions</button>
         <button class="btn" id="methodsRefresh" type="button">${icon('refresh', 14)} Refresh</button>
       </div>
     </div>
@@ -135,9 +136,46 @@ function viewMethods(root) {
     state.methodsFilter = { method_id: '', provider_type: '', status: '', plugin_id: '', page: 1, page_size: 50 };
     renderView('methods');
   });
+  $('#functionsShow',root).onclick=async()=>{
+    const items=[];
+    for(let page=1;page<=100;page++){
+      const response=await api('GET','/api/v1/functions?page_size=100&page='+page,{log:false});
+      if(!response.ok){showErrorModal(response,{title:'Cannot load Functions'});return;}
+      items.push(...response.data.items);
+      if(items.length>=response.data.total)break;
+    }
+    mountDrawer(`<div class="drawer-head"><div class="drawer-title">Functions · dc1</div><button data-close-drawer class="icon-close">×</button></div>
+    <div class="drawer-body"><input id="functionFilter" class="input" placeholder="Filter by function or provider">
+    <p class="muted small">Use the dc1 expression language in Task settings. Arrays and strings expose .length as a property.</p>
+    <details class="detail-panel mt-12"><summary>Preview built-in expressions</summary>
+    <label>Expression<input class="input mono" id="dcExpr" value="&#36;{now().startOf('month').add(-1,'month').format('YYYY-MM-DD')}"></label>
+    <label>Sample input JSON<textarea class="input mono" id="dcSample">{"count":3}</textarea></label>
+    <label>Instant<input class="input" id="dcTime" value="2024-03-01T00:00:00+08:00"></label>
+    <label>Time zone<input class="input" id="dcZone" value="Asia/Shanghai"></label>
+    <button class="btn" id="dcTry" type="button">Evaluate sample</button><pre id="dcResult"></pre></details>
+    ${items.map(f=>`<details class="detail-panel mt-12" data-fn><summary class="mono">${esc(f.function_id)} · ${esc(f.version)} · ${esc(f.provider_id)} · ${esc(f.status)}</summary>${jsonBlock(f)}</details>`).join('')}</div>`);
+    $('#dcTry').onclick=async()=>{
+      const out=$('#dcResult');
+      try {
+        const body={expression:$('#dcExpr').value,input:JSON.parse($('#dcSample').value),
+          instant:$('#dcTime').value,timezone:$('#dcZone').value};
+        const res=await api('POST','/api/v1/functions/preview',{body,log:false});
+        out.textContent=JSON.stringify(mask(res.ok?res.data:res.error),null,2);
+      } catch(e){out.textContent='Check the sample input.';}
+    };
+    const search=$('#functionFilter');
+    if(search)search.oninput=()=>$$('[data-fn]').forEach(d=>d.hidden=!d.textContent.toLowerCase().includes(search.value.toLowerCase()));
+  };
   $('#methodsRefresh', root).addEventListener('click', () => loadMethods(false));
   const tableEl = $('#methodsTable', root);
   tableEl.addEventListener('click', (e) => {
+    const use = e.target.closest('[data-use-method]');
+    if (use) {
+      const method = builderMethodInfo(use.dataset.methodId, use.dataset.methodVersion);
+      if (method) useMethodInBuilder(method);
+      else toast('Refresh methods to load this version.', 'warn');
+      return;
+    }
     const btn = e.target.closest('[data-method-detail]');
     if (btn) openMethodDetail(btn.getAttribute('data-method-id'), btn.getAttribute('data-method-version'));
   });
@@ -194,7 +232,7 @@ async function loadMethods(silent) {
           <td><div class="row gap-6 wrap">${side}${idem}</div></td>
           <td>${badge(m.status)}</td>
           <td class="nowrap muted">${esc(m.timeout !== null && m.timeout !== undefined ? String(m.timeout) + ' s' : '-')}</td>
-          <td class="actions-cell"><button class="btn ghost sm" data-method-detail data-method-id="${esc(m.method_id)}" data-method-version="${esc(m.version)}" type="button">Details</button></td>
+          <td class="actions-cell"><button class="btn sm" type="button" data-use-method data-method-id="${esc(m.method_id)}" data-method-version="${esc(m.version)}">Use in Builder</button><button class="btn ghost sm" data-method-detail data-method-id="${esc(m.method_id)}" data-method-version="${esc(m.version)}" type="button">Details</button></td>
         </tr>`;
       }).join('')}</tbody></table></div>`);
   }
@@ -247,7 +285,8 @@ async function openMethodDetail(methodId, version, pin=false) {
     </div>`;
   const owner=m.plugin_id||(m.provider_type==='plugin'&&m.provider_id);
   const ownerVersion=m.plugin_version||m.provider_version;
-  detailPanel(html,'method',methodId,version,pin,'<button class="btn sm" id="testViaNode">Test via node</button>'+(owner&&ownerVersion?'<button class="btn sm" id="ownerPlugin">Plugin</button>':''));
+  detailPanel(html,'method',methodId,version,pin,'<button class="btn sm" id="useMethodBuilder">Use in Builder</button><button class="btn sm" id="testViaNode">Test via node</button>'+(owner&&ownerVersion?'<button class="btn sm" id="ownerPlugin">Plugin</button>':''));
+  $('#useMethodBuilder').onclick=()=>useMethodInBuilder(m);
   if($('#ownerPlugin'))$('#ownerPlugin').onclick=()=>openPluginDetail(owner,ownerVersion);
   $('#testViaNode').onclick=()=>{
     const value=prompt('Task ID@version');
@@ -502,6 +541,7 @@ async function openPluginDetail(pluginId, version, pin=false) {
       <button class="icon-close" data-close-drawer type="button" aria-label="Close">×</button>
     </div>
     <div class="drawer-body">
+      ${Object.keys(p.public_assets||{}).length ? `<div class="section-title">Declared assets</div>${Object.entries(p.public_assets).map(([name,a])=>`<div class="mono small"><a target="_blank" rel="noopener noreferrer" href="${esc(baseUrl()+'/assets/'+encodeURIComponent(p.plugin_id)+'/'+encodeURIComponent(p.version)+'/'+name)}">${esc(name)}</a> · ${esc(a.size_bytes)} bytes</div>`).join('')}` : ''}
       ${p.last_error ? `<div class="alert error"><div><div class="alert-title">Last load / Operation failed</div><div class="mono small">${esc(p.last_error)}</div></div></div>` : ''}
       <div class="detail-panel mt-12">
         <div class="kv-list">

@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
+
+import pytest
+
 
 from sqlalchemy import text
 
@@ -15,6 +19,14 @@ from support import (
     start_node,
     start_run,
 )
+
+
+TICK_NOW = 1704067230.0
+
+
+@pytest.fixture(autouse=True)
+def fixed_scheduler_clock(monkeypatch):
+    monkeypatch.setattr("app.scheduler.service.time", SimpleNamespace(time=lambda: TICK_NOW))
 
 
 def _schedule_task(task_id: str = "sched_task", *, with_delay: float | None = None) -> dict:
@@ -184,7 +196,7 @@ def test_tick_fires_due_schedule_with_idempotency_and_advances_next_fire(api):
     publish(client, _schedule_task())
     s = _create_schedule(client)
     sid = s["schedule_id"]
-    due_ts = time.time() - 1.0
+    due_ts = TICK_NOW - 1.0
     _force_next(engine, sid, due_ts)
 
     fired = engine.schedule_service.tick()
@@ -206,7 +218,7 @@ def test_tick_fires_due_schedule_with_idempotency_and_advances_next_fire(api):
 
     row = _schedule_row(engine, sid)
     assert row["last_fire_at"] is not None
-    assert row["next_fire_at"] > time.time()
+    assert row["next_fire_at"] > TICK_NOW
 
     # not due anymore -> no fire
     assert engine.schedule_service.tick() == []
@@ -217,7 +229,7 @@ def test_tick_fires_due_schedule_with_idempotency_and_advances_next_fire(api):
     assert len(fired2) == 1
     assert fired2[0]["duplicate"] is True and fired2[0]["run_id"] == rid
     assert len(client.get("/runs", params={"trigger_source": "schedule"}).json()["data"]["items"]) == 1
-    assert _schedule_row(engine, sid)["next_fire_at"] > time.time()
+    assert _schedule_row(engine, sid)["next_fire_at"] > TICK_NOW
 
 
 def test_disabled_schedule_is_not_fired(api):
@@ -225,7 +237,7 @@ def test_disabled_schedule_is_not_fired(api):
     publish(client, _schedule_task())
     s = _create_schedule(client, enabled=False)
     sid = s["schedule_id"]
-    _force_next(engine, sid, time.time() - 1.0)
+    _force_next(engine, sid, TICK_NOW - 1.0)
     assert engine.schedule_service.tick() == []
     assert _runs_for_schedule(client, sid) == []
     # enabling recomputes a future next_fire_at (does not fire the past timestamp)
@@ -240,7 +252,7 @@ def test_misfire_policy_skip_and_run_once(api):
     publish(client, _schedule_task())
     skip_s = _create_schedule(client, name="skip", misfire_policy="skip")
     once_s = _create_schedule(client, name="once", misfire_policy="run_once")
-    old_ts = time.time() - 300.0  # 5 minutes in the past -> multiple missed fires for '* * * * *'
+    old_ts = TICK_NOW - 300.0  # 5 minutes in the past -> multiple missed fires for '* * * * *'
     _force_next(engine, skip_s["schedule_id"], old_ts)
     _force_next(engine, once_s["schedule_id"], old_ts)
 
@@ -253,7 +265,7 @@ def test_misfire_policy_skip_and_run_once(api):
     once = by_sid[once_s["schedule_id"]]
     assert once["skipped_reason"] is None
     once_ts = once["scheduled_time"]
-    assert old_ts < once_ts <= time.time()
+    assert old_ts < once_ts <= TICK_NOW
     assert once_ts == max(once_ts, old_ts)
     rid = once["run_id"]
     runs = _runs_for_schedule(client, once_s["schedule_id"])
@@ -262,7 +274,7 @@ def test_misfire_policy_skip_and_run_once(api):
     poll_run(client, rid)
     for sid in (skip_s["schedule_id"], once_s["schedule_id"]):
         row = _schedule_row(engine, sid)
-        assert row["next_fire_at"] > time.time()
+        assert row["next_fire_at"] > TICK_NOW
         assert row["last_fire_at"] is not None
 
 
@@ -273,7 +285,7 @@ def test_overlap_policy_skip_and_allow(api):
     allow_s = _create_schedule(client, name="allow", task_id="sched_slow", overlap_policy="allow")
 
     # first fire for both schedules -> two active runs (integer second inside the misfire grace window)
-    due1 = int(time.time()) - 1
+    due1 = int(TICK_NOW) - 1
     _force_next(engine, skip_s["schedule_id"], due1)
     _force_next(engine, allow_s["schedule_id"], due1)
     fired1 = engine.schedule_service.tick()
@@ -284,7 +296,7 @@ def test_overlap_policy_skip_and_allow(api):
         assert client.get(f"/runs/{rid}").json()["data"]["status"] in ("pending", "running", "waiting")
 
     # second due fire while the runs are still active (distinct integer fire time)
-    due2 = int(time.time())
+    due2 = int(TICK_NOW)
     assert due2 != due1
     _force_next(engine, skip_s["schedule_id"], due2)
     _force_next(engine, allow_s["schedule_id"], due2)
@@ -318,7 +330,7 @@ def test_concurrency_limit_defers_schedule_fire(settings_factory):
         busy = start_run(client, "sched_blocker", input_data={"label": "busy"})["run"]["run_id"]
         s = _create_schedule(client)
         sid = s["schedule_id"]
-        due = time.time() - 0.5
+        due = TICK_NOW - 0.5
         _force_next(engine, sid, due)
         fired = engine.schedule_service.tick()
         assert fired == []
@@ -337,7 +349,7 @@ def test_multiple_schedules_fire_independently(api):
     publish(client, _schedule_task())
     s1 = _create_schedule(client, name="one", input={"label": "one"})
     s2 = _create_schedule(client, name="two", input={"label": "two"})
-    now = time.time()
+    now = TICK_NOW
     _force_next(engine, s1["schedule_id"], now - 0.8)
     _force_next(engine, s2["schedule_id"], now - 0.4)
     fired = engine.schedule_service.tick()

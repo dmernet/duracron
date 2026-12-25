@@ -289,3 +289,13 @@ The matching example Webhook Task is `examples/tasks/plugin/inventory_webhook.js
 6. Every package in `requirements.txt` must be preinstalled in the deployment image, or use only the standard library.
 7. Output must be `json.dumps`-serializable and conform to `output_schema`.
 8. Before deleting/upgrading, resolve runs and published/deprecated Task versions referencing the plugin version.
+
+See [Response kit and workflow examples](response_kit_walkthrough.md).
+
+## Live output and transfer handles
+
+See the [response kit source](examples/response-kit/plugin/demo.py). A live producer must await each context.stream.write or context.stream.emit. Return a small summary. The host assigns event IDs and terminal events. Check cancellation between calls. A node test can receive no stream.
+
+For a current-Run upload use a context manager around context.open_artifact_reader(artifact_id). Read up to 65536 bytes per call until EOF. For downloads obtain context.stage_artifact(name, content_type), write bounded byte chunks, finish once to publish metadata, and call abort in finally to remove any uncommitted file. Handles are attempt-scoped. Use a real isolated Run for transfer tests.
+
+Function-only packages use manifest_version 2. Declare functions with function_id, version, entrypoint, parameters and return_schema. The callable receives positional values. Keep it pure and deterministic. Host operations belong in Methods. Only enable trusted Python packages. The in-process backend provides no code isolation.

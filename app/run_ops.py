@@ -45,11 +45,8 @@ def rerun_run(run_service: Any, task_service: Any, db: DatabaseBackend, run_id: 
         idempotency_scope="api" if idempotency_key else None,
         idempotency_key=idempotency_key,
         run_kind="production", triggered_by=actor, rerun_of=run_id,
+        audit=(actor, request_id, "RUN_RERUN"),
     )
-    # audit row (best-effort; create_run_from_task is not audit-aware)
-    with db.transaction() as conn:
-        record_audit(conn, actor, request_id, "RUN_RERUN", "run",
-                     (result.get("run") or {}).get("run_id", run_id))
     return result
 
 
@@ -77,7 +74,7 @@ def batch_cancel(run_service: Any, db: DatabaseBackend, run_ids: list[str], *,
             results.append({"run_id": rid, "success": True, "status": "cancelling", "error": None})
             continue
         try:
-            cancelled = run_service.cancel_run(rid)
+            cancelled = run_service.cancel_run(rid, audit=(actor, request_id))
         except EngineError as exc:
             if exc.code == "RUN_ALREADY_TERMINAL":
                 results.append({"run_id": rid, "success": False, "status": run["status"],
@@ -86,8 +83,6 @@ def batch_cancel(run_service: Any, db: DatabaseBackend, run_ids: list[str], *,
                 continue
             raise
         results.append({"run_id": rid, "success": True, "status": cancelled.get("status"), "error": None})
-        with db.transaction() as conn:
-            record_audit(conn, actor, request_id, "RUN_CANCEL", "run", rid)
     return {"results": results}
 
 
@@ -106,10 +101,8 @@ def manual_schedule_run(schedule_service: Any, db: DatabaseBackend, schedule_id:
         idempotency_scope="api" if idempotency_key else None,
         idempotency_key=idempotency_key,
         run_kind="production", triggered_by=f"schedule:{schedule_id}:manual",
+        audit=(actor, request_id, "SCHEDULE_RUN"),
     )
-    with db.transaction() as conn:
-        record_audit(conn, actor, request_id, "SCHEDULE_RUN", "run",
-                     (result.get("run") or {}).get("run_id"))
     return result
 
 
@@ -210,11 +203,16 @@ def route_test(engine: Any, route_id: str, body: dict) -> dict:
         "auth_type": auth_type,
         "rate_limited": False,
     }
+
+
+def create_test_run(engine, task_id, version, input_data, allow_side_effects, *, actor="anonymous", request_id=None):
     """Create a draft test Run (document 11 section 3)."""
     from app.core.errors import TASK_VALIDATION_ERROR
     from app.task_engine.parser import parse_definition
     from app.task_engine.validator import validate_task_publish
 
+    from app.runs.service import validate_run_input, validate_run_schema
+    input_data = validate_run_input(engine.settings, input_data)
     task_service = engine.task_service
     tv = task_service.get_version_row(task_id, version)
     if tv is None:
@@ -237,6 +235,10 @@ def route_test(engine: Any, route_id: str, body: dict) -> dict:
         raise EngineError(TASK_VALIDATION_ERROR, "Task publish validation failed", details=ref_errors)
     # side-effect opt-in check
     defn = parse_definition(raw)
+    validate_run_schema(defn, task_id, version, input_data)
+    from app.execution.interface import definition_uses_live_streams, require_stream_capability
+    if definition_uses_live_streams(defn):
+        require_stream_capability(engine.backend)
     offending = []
     for node in defn.method_nodes():
         cfg = node.get("config") or {}
@@ -247,32 +249,22 @@ def route_test(engine: Any, route_id: str, body: dict) -> dict:
         raise EngineError(TEST_RUN_SIDE_EFFECT_FORBIDDEN,
                           "Task contains side-effecting methods; set allow_side_effects=true to run",
                           details={"node_ids": sorted(offending)})
-    # test concurrency limit
-    with engine.db.read() as conn:
-        from sqlalchemy import text as _text
-        active_test = conn.execute(
-            _text("SELECT COUNT(*) AS c FROM runs WHERE run_kind='test'"
-                  " AND status IN ('pending','running','waiting','cancelling')")
-        ).fetchone()._mapping["c"]
-    if int(active_test) >= int(engine.settings.max_concurrent_test_runs):
-        raise EngineError("CONCURRENCY_LIMIT_EXCEEDED", "Test run concurrency limit reached",
-                          details={"limit_kind": "test", "limit": engine.settings.max_concurrent_test_runs,
-                                   "active_test_runs": int(active_test)})
     snapshot = engine.registry.build_dependency_snapshot(
         task_id, version, tv["definition_hash"], defn.method_refs()
     )
+    from app.functions.registry import bind
+    with engine.db.read() as conn:
+        snapshot["functions"]=bind(conn,raw)
     submission = RunSubmission(
         task_id=task_id, task_version=version, trigger_source="api",
         trigger_ref=f"test:{request_id or ''}", input=input_data, definition=defn,
         definition_hash=tv["definition_hash"], dependency_snapshot=snapshot,
-        run_kind="test", triggered_by=actor,
+        run_kind="test", triggered_by=actor, draft_revision=tv["revision"],
+        audit=(actor, request_id, "TASK_TEST_RUN"),
     )
     result = engine.backend.submit_run(submission)
     from app.runs.service import format_run
     result["run"] = format_run(result.get("run"))
-    with engine.db.transaction() as conn:
-        record_audit(conn, actor, request_id, "TASK_TEST_RUN", "run",
-                     (result.get("run") or {}).get("run_id"))
     return result
 
 
@@ -337,10 +329,27 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
     from app.methods.base import normalize_method_output
     from app.plugins.backend import invoke_plugin
     logs = []
+    log_bytes = 0
+
+    def log(level, msg, tokens):
+        nonlocal log_bytes
+        cap = engine.settings.node_log_max_bytes
+        if log_bytes > cap:
+            return
+        message = str(redact_value(msg, tokens))
+        log_bytes += len(message.encode())
+        if log_bytes > cap:
+            from app.observability import TRUNCATED_MARKER
+            level, message = "error", TRUNCATED_MARKER
+        logs.append({"level": level, "message": message})
+
     ctx = MethodContext(
         run_id="", node_id=node_id, execution_id=f"nodetest:{node_id}", timeout=timeout,
+        asset_settings=engine.settings,
+        stage_artifact=None,
+        open_artifact_reader=lambda aid:engine.artifact_service.open_reader(None,aid),
         task_id=task_id, task_version=version,
-        node_log_sink=lambda level, msg, tokens: logs.append({"level": level, "message": redact_value(msg, tokens)}),
+        node_log_sink=log,
         secret_resolver=engine.secret_service.resolve,
         artifact_reader=engine.artifact_service.read,
         artifact_storer=lambda n, d, ct="application/octet-stream": engine.artifact_service.store(
@@ -362,7 +371,8 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
     started = _time.monotonic()
     expired = False
     try:
-        outcome = asyncio.run(asyncio.wait_for(execute(), timeout))
+        with engine.backend.node_test_slot():
+            outcome = asyncio.run(asyncio.wait_for(execute(), timeout))
         if outcome.status == "success":
             output = outcome.output if outcome.output is not None else {}
             if validate_schema(row.get("output_schema") or {}, output):
@@ -375,6 +385,8 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
             result = {"status": outcome.status if outcome.status in ("timeout", "cancelled") else "failed",
                       "output": None, "error": {"code": error.get("code", "METHOD_EXECUTION_ERROR"),
                       "message": error.get("message", "Method failed"), "failure_class": outcome.status}}
+    except EngineError:
+        raise
     except asyncio.TimeoutError:
         expired = True
         ctx.cancel_event.set()
@@ -390,11 +402,15 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
                   "error": {"code": "SCRIPT_FAILED", "message": f"{type(exc).__name__}: {exc}",
                             "failure_class": "execution_error"}}
     duration_ms = int((_time.monotonic() - started) * 1000)
-    with engine.db.transaction() as conn:
-        record_audit(conn, actor, request_id, "TASK_NODE_TEST", "task_version",
-                     f"{task_id}@{version}", version,
-                     detail={"node_id": node_id, "status": result["status"], "duration_ms": duration_ms,
-                             "allow_side_effects": bool(body.get("allow_side_effects"))})
+    try:
+        with engine.db.transaction() as conn:
+            record_audit(conn, actor, request_id, "TASK_NODE_TEST", "task_version",
+                         f"{task_id}@{version}", version,
+                         detail={"node_id": node_id, "status": result["status"], "duration_ms": duration_ms,
+                                 "allow_side_effects": bool(body.get("allow_side_effects"))})
+    except Exception:
+        from app.core.logging import get_logger
+        get_logger("node_test").exception("Failed to audit node test %s", node_id)
     if expired:
         raise EngineError(NODE_TEST_TIMEOUT, "Node test exceeded its deadline")
     return redact_value({"status": result["status"], "output": result.get("output"), "error": result.get("error"),

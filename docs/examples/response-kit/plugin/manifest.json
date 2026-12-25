@@ -1,0 +1,60 @@
+{
+  "plugin_id": "response_kit",
+  "name": "Response kit",
+  "description": "Local demo",
+  "version": "1.0.0",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [
+    {
+      "method_id": "demo.generate",
+      "name": "generate",
+      "version": "1.0.0",
+      "entrypoint": "demo:generate",
+      "input_schema": {
+        "type": "object"
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "timeout": 10,
+      "retry_policy": {
+        "max_attempts": 1,
+        "delay_seconds": 0
+      },
+      "idempotency": "none",
+      "side_effect": false
+    },
+    {
+      "method_id": "demo.render",
+      "name": "render",
+      "version": "1.0.0",
+      "entrypoint": "demo:render",
+      "input_schema": {
+        "type": "object"
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "timeout": 10,
+      "retry_policy": {
+        "max_attempts": 1,
+        "delay_seconds": 0
+      },
+      "idempotency": "none",
+      "side_effect": false
+    }
+  ],
+  "public_assets": [
+    "css/result.css",
+    "mark.png"
+  ],
+  "resources": {
+    "schemas": [
+      "resources/schemas/pages.json"
+    ],
+    "seeds": [
+      "resources/seeds/home.json"
+    ]
+  }
+}

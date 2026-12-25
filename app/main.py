@@ -79,6 +79,7 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
             allow_credentials=False,
             allow_methods=["*"],
             allow_headers=["*"],
+            expose_headers=["X-DuraCron-Stream-ID","X-DuraCron-Resume-Token","X-DuraCron-Stream-Mode"] if "*" not in cors_origins else [],
             max_age=600,
         )
 
@@ -90,9 +91,10 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
     async def readyz(request: Request) -> Any:
         eng: Engine = request.app.state.engine
         ready, checks = await _to_thread(eng.readiness)
+        maintenance = await _to_thread(eng.maintenance_status)
         if not ready:
             raise EngineError(UNAVAILABLE, "Engine is not ready", details=[checks])
-        return ok({"status": "ready", "checks": checks})
+        return ok({"status": "ready", "checks": checks, "maintenance": maintenance})
 
     app.include_router(management.router)
     app.include_router(management.router, prefix="/api/v1")
@@ -111,6 +113,8 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
     app.include_router(bundles_api.router, prefix="/api/v1")
     app.include_router(testing_api.router, prefix="/api/v1")
     app.include_router(debug.router)
+    from app.assets import router as asset_router
+    app.include_router(asset_router)
     app.include_router(webhooks.router)
     return app
 

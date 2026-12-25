@@ -72,6 +72,8 @@ class TaskService:
                 artifact_exists=self.artifact_service.artifact_exists,
                 require_exist=require_exist,
             ))
+        from app.http_modes import validate_literals
+        findings.extend(validate_literals(raw,self.settings))
         return findings
 
     def _validate_with_refs(self, raw: Any, require_exist: bool) -> None:
@@ -299,6 +301,13 @@ class TaskService:
             tv = self._require_version_row(conn, task_id, version)
         return self._version_detail(tv)
 
+    def export_with_functions(self, task_id: str, version: str) -> dict:
+        from app.functions.registry import published_functions
+        tv = self.get_task_version(task_id, version)
+        with self.db.read() as conn:
+            pins = published_functions(conn, task_id, version)
+        return dict(definition=tv["definition"], definition_hash=tv["definition_hash"], functions=pins)
+
     def export_definition(self, task_id: str, version: str) -> dict:
         tv = self.get_task_version(task_id, version)
         return tv["definition"]
@@ -322,6 +331,13 @@ class TaskService:
                     get_task_version=lambda tid, ver: self._version_row_for_validation(tid, ver),
                     max_subflow_depth=self.settings.max_subflow_depth,
                 )
+        if not errors:
+            from app.http_modes import validate_literals
+            errors.extend(validate_literals(raw,self.settings))
+        if not errors and mode=="publish":
+            from app.functions.registry import bind
+            with self.db.read() as conn:
+                bind(conn,raw)
         if errors:
             raise _validation_error(errors, "Task validation failed" if mode == "publish" else "Task definition is invalid")
         return {"valid": True, "mode": mode, "errors": []}
@@ -354,7 +370,9 @@ class TaskService:
             if ref_errors:
                 raise _validation_error(ref_errors, "Task publish validation failed")
             defn = parse_definition(raw)
-            deps_to_insert = []
+            from app.functions.registry import bind
+            deps_to_insert = [("@fn:"+f["function_id"],f["version"],f["provider_type"],f["provider_id"],f["provider_version"])
+                              for f in bind(conn,raw)]
             for mid, mver in defn.method_refs():
                 mrow = self.registry.resolve_for_new_run(mid, mver)
                 deps_to_insert.append((mid, mver, mrow["provider_type"], mrow["provider_id"], mrow["provider_version"]))

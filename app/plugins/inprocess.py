@@ -47,12 +47,25 @@ class InProcessBackend:
             check_requirements(package.location)
             runtime = load_plugin(package.location, package.manifest,
                                   plugin_id=key.plugin_id, version=key.plugin_version)
+            import importlib
+            runtime.functions={}
+            for desc in package.manifest.get("functions",[]):
+                mod,attr=desc["entrypoint"].split(":")
+                try:
+                    fn=getattr(importlib.import_module(runtime.module_name+"."+mod),attr)
+                    inspect.signature(fn).bind(*([None]*len(desc["parameters"])))
+                except Exception as exc:
+                    raise EngineError(PLUGIN_LOAD_FAILED,"Invalid Function entrypoint") from exc
+                if not callable(fn) or inspect.iscoroutinefunction(fn):
+                    raise EngineError(PLUGIN_LOAD_FAILED,"Expected synchronous Function")
+                runtime.functions[(desc["function_id"],desc["version"])]=(fn,desc)
             expected = {(m["method_id"], m["version"]) for m in package.manifest["methods"]}
             if set(runtime.methods) != expected:
                 raise EngineError(PLUGIN_LOAD_FAILED, "Loaded methods differ from manifest")
             with self._lock:
                 if self._closed or key in self._retiring:
                     raise EngineError(PLUGIN_LOAD_FAILED, "Plugin unloaded during initialization")
+                runtime.asset_index = package.manifest.get("_asset_index", {})
                 self._loaded[key] = runtime
                 self._loading.pop(key)
                 future.set_result(None)
@@ -64,6 +77,32 @@ class InProcessBackend:
                 self._retiring.discard(key)
                 future.set_exception(exc)
             raise
+
+    def evaluate_function(self, call):
+        from app.functions.registry import arguments
+        from app.task_engine.schema import validate_schema
+
+        if call.cancelled is not None and call.cancelled():
+            raise MethodCancelled()
+        if call.remaining_budget is not None and call.remaining_budget < 0:
+            raise EngineError("EXPRESSION_LIMIT_EXCEEDED", "Expression budget exhausted")
+        binding = call.binding
+        key = PluginKey(binding["provider_id"], binding["provider_version"])
+        with self._lock:
+            runtime = self._loaded.get(key)
+            entry = runtime.functions.get((binding["function_id"], binding["version"])) if runtime else None
+            if entry is None:
+                raise EngineError(FROZEN_PROVIDER_UNAVAILABLE, "Pinned function unavailable")
+            fn, desc = entry
+        args = arguments(desc, json_copy(list(call.args)))
+        if call.cancelled is not None and call.cancelled():
+            raise MethodCancelled()
+        result = json_copy(fn(*args))
+        if call.cancelled is not None and call.cancelled():
+            raise MethodCancelled()
+        if validate_schema(desc["return_schema"], result):
+            raise EngineError("FUNCTION_OUTPUT_INVALID", "Unexpected output")
+        return result
 
     def get_methods(self, key: PluginKey):
         with self._lock:
@@ -115,7 +154,7 @@ class InProcessBackend:
             self._active[request.invocation_id] = (host, asyncio.current_task())
             self._pins[key] = self._pins.get(key, 0) + 1
         try:
-            ctx = host.context_for(request)
+            ctx = host.context_for(request, runtime.asset_index)
             ctx.raise_if_cancelled()
             fn = method.fn
             if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, "__call__", None)):

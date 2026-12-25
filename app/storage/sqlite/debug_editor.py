@@ -56,6 +56,8 @@ def mutate(settings, body):
         with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as conn, conn:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")
+            from app.storage.business import protect_internal
+            conn.set_authorizer(protect_internal)
             _apply(conn, body)
     except (sqlite3.Error, OverflowError) as exc:
         raise EngineError(INVALID_REQUEST, f"Cannot save changes: {exc}") from exc
