@@ -40,20 +40,10 @@ _HASH_ALGORITHMS = {"sha256", "sha1", "sha512", "md5"}
 _HMAC_ALGORITHMS = {"hmac-sha256", "hmac-sha1", "hmac-sha512"}
 
 
-def _workdir_root(settings: Any) -> str:
-    root = settings.script_workdir
-    os.makedirs(root, exist_ok=True)
-    return root
-
-
 def _run_dir(settings: Any, context: MethodContext) -> str:
-    if not context.run_id:
-        # node test: use _node_tests/<node_id>
-        base = os.path.join(_workdir_root(settings), "_node_tests", context.node_id or "node")
-    else:
-        base = os.path.join(_workdir_root(settings), context.run_id)
-    os.makedirs(base, exist_ok=True)
-    return base
+    if context.work_scope is None:
+        raise MethodBusinessError(FILE_PATH_INVALID, "Missing work scope")
+    return context.work_scope.directory(context)
 
 
 def _safe_relative(path: str, base: str) -> str:
@@ -341,6 +331,11 @@ class FileReadMethod(BaseMethod):
         self._settings = settings
 
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
+        if context.node_test_request_id:
+            return await context.work_scope.run_test_file(self.run, context, inputs)
+        return self.run(context, inputs)
+
+    def run(self, context: MethodContext, inputs: dict) -> Any:
         has_artifact = "artifact_id" in inputs and inputs["artifact_id"] is not None
         has_path = "path" in inputs and inputs["path"] is not None
         if has_artifact == has_path:
@@ -401,6 +396,11 @@ class FileWriteMethod(BaseMethod):
         self._settings = settings
 
     async def execute(self, context: MethodContext, inputs: dict) -> Any:
+        if context.node_test_request_id:
+            return await context.work_scope.run_test_file(self.run, context, inputs)
+        return self.run(context, inputs)
+
+    def run(self, context: MethodContext, inputs: dict) -> Any:
         base = _run_dir(self._settings, context)
         full = _safe_relative(inputs["path"], base)
         encoding = inputs.get("encoding", "utf-8")
@@ -429,6 +429,7 @@ class FileWriteMethod(BaseMethod):
         if inputs.get("store_artifact"):
             name = inputs.get("artifact_name") or os.path.basename(inputs["path"])
             ct = inputs.get("artifact_content_type") or "application/octet-stream"
+            context.raise_if_cancelled()
             artifact = context.store_artifact(name, data, ct)
         return {"path": inputs["path"], "size_bytes": len(data), "sha256": sha, "artifact": artifact}
 

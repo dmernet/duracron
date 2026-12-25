@@ -1,0 +1,13 @@
+{
+  "key": "result",
+  "schema": "templates",
+  "match": [
+    "id"
+  ],
+  "rows": [
+    {
+      "id": 1,
+      "body": "<!doctype html><meta charset=\"utf-8\"><title>{title}</title>\n<link rel=\"stylesheet\" href=\"{css}\">\n<main><img width=\"16\" height=\"16\" src=\"{image}\" alt=\"\"> {title}</main>\n"
+    }
+  ]
+}

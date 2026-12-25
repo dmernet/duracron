@@ -30,7 +30,7 @@ def function_plugin(plugin_id, function_id, source, *, version="1.0.0"):
         version=version,
         entrypoint="functions:run",
         parameters=[],
-        return_schema={"type": "string"},
+        errors=[], examples=[dict(args=[], result="ok")], return_schema={"type": "string"},
     )
     manifest = dict(
         manifest_version=2,

@@ -74,7 +74,8 @@ def functions(request: Request):
 
     page, size = parse_pagination(request)
     with _engine(request).db.read() as conn:
-        rows = list(catalog(conn))
+        from app.functions.registry import discovery
+        rows = [discovery(row) for row in catalog(conn)]
     return ok(dict(items=rows[(page - 1) * size : page * size], total=len(rows), page=page, page_size=size))
 
 

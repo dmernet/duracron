@@ -29,15 +29,17 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def context(**overrides) -> MethodContext:
-    values = dict(run_id="run_tests", node_id="node_tests", execution_id="exec_tests")
+def context(settings, **overrides) -> MethodContext:
+    values = dict(run_id="run_"+"a"*32, node_id="node_tests", execution_id="exec_tests")
     values.update(overrides)
-    return MethodContext(**values)
+    from app.core.workdirs import Workdirs
+    settings.ensure_dirs()
+    return MethodContext(**values, work_scope=Workdirs(settings,None).issue((values["run_id"],)))
 
 
 def test_python_optional_required_and_explicit_null_results(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     out = run(PythonExecMethod(settings).execute(ctx, {"code": "value = 5"}))
     assert out["result"] is None and out["exit_code"] == 0
     out = run(PythonEvalMethod(settings).execute(ctx, {"code": "result = None"}))
@@ -54,7 +56,7 @@ def test_python_optional_required_and_explicit_null_results(settings_factory):
 
 def test_shell_string_and_argv_forms(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     out = run(ShellExecMethod(settings).execute(ctx, {"command": "printf hi"}))
     assert out["exit_code"] == 0 and out["stdout"] == "hi"
     out = run(ShellExecMethod(settings).execute(ctx, {
@@ -70,7 +72,7 @@ def test_shell_string_and_argv_forms(settings_factory):
 
 def test_shell_cwd_validation_before_spawn(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     for cwd in ("../escape", "missing"):
         with pytest.raises(MethodBusinessError) as error:
             run(ShellExecMethod(settings).execute(ctx, {"command": "true", "cwd": cwd}))
@@ -79,7 +81,7 @@ def test_shell_cwd_validation_before_spawn(settings_factory):
 
 def test_script_capture_boundary_matrix(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     settings.script_output_max_bytes = 4
     for payload, kept, truncated in (
         ("", "", False),
@@ -102,7 +104,7 @@ def test_script_capture_boundary_matrix(settings_factory):
 def test_simultaneous_large_stdin_stdout_stderr(settings_factory):
     settings = settings_factory()
     settings.script_output_max_bytes = 1024
-    ctx = context()
+    ctx = context(settings)
     code = (
         "import sys\n"
         "data = sys.stdin.buffer.read()\n"
@@ -122,7 +124,7 @@ def test_simultaneous_large_stdin_stdout_stderr(settings_factory):
 def test_script_environment_is_fresh_per_invocation(settings_factory, monkeypatch):
     settings = settings_factory()
     monkeypatch.setenv("DURACRON_UNLISTED_SENTINEL", "private")
-    ctx = context()
+    ctx = context(settings)
     code = (
         "import os\n"
         "print(os.environ.get('DURACRON_UNLISTED_SENTINEL', 'missing'),"
@@ -141,7 +143,7 @@ def test_script_environment_is_fresh_per_invocation(settings_factory, monkeypatc
 
 def test_script_unavailable_before_spawn(settings_factory, tmp_path):
     settings = settings_factory(python_executable=str(tmp_path / "missing-python"))
-    ctx = context()
+    ctx = context(settings)
     with pytest.raises(MethodExecutionError) as error:
         run(PythonEvalMethod(settings).execute(ctx, {"code": "result = 1"}))
     assert error.value.code == "SCRIPT_UNAVAILABLE"
@@ -152,7 +154,7 @@ def test_script_unavailable_before_spawn(settings_factory, tmp_path):
 
 def test_script_timeout_kills_descendant_group(settings_factory, tmp_path):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     pid_file = tmp_path / "child.pid"
     started = time.monotonic()
     with pytest.raises(MethodExecutionError) as error:
@@ -176,7 +178,7 @@ def test_script_timeout_kills_descendant_group(settings_factory, tmp_path):
 
 def test_script_cooperative_cancellation(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     trigger = threading.Timer(0.2, ctx.cancel_event.set)
     trigger.start()
     started = time.monotonic()
@@ -193,10 +195,10 @@ def test_script_cooperative_cancellation(settings_factory):
 
 def test_script_temporary_files_cleaned_on_success_and_failure(settings_factory):
     settings = settings_factory()
-    ctx = context(run_id="cleanup_run")
+    ctx = context(settings)
     out = run(PythonEvalMethod(settings).execute(ctx, {"code": "result = 'ok'"}))
     assert out["result"] == "ok"
-    base = os.path.join(settings.script_workdir, "cleanup_run")
+    base = os.path.join(settings.script_workdir, ctx.run_id)
     assert not [n for n in os.listdir(base) if n.startswith(".duracron_")]
     with pytest.raises(MethodExecutionError) as error:
         run(PythonEvalMethod(settings).execute(ctx, {"code": "result = {1, 2}"}))
@@ -206,7 +208,7 @@ def test_script_temporary_files_cleaned_on_success_and_failure(settings_factory)
 
 def test_template_policies_and_errors(settings_factory):
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     method = TemplateRenderMethod(settings)
     assert run(method.execute(ctx, {
         "template": "Hello {{ name }}", "data": {"name": "x"},
@@ -230,7 +232,7 @@ def test_template_policies_and_errors(settings_factory):
 
 def test_template_output_budget(settings_factory):
     settings = settings_factory(max_inline_output_bytes=8)
-    ctx = context()
+    ctx = context(settings)
     method = TemplateRenderMethod(settings)
     assert run(method.execute(ctx, {"template": "12345678"}))["text"] == "12345678"
     assert run(method.execute(ctx, {"template": "éééé"}))["text"] == "éééé"
@@ -257,7 +259,7 @@ def test_template_compile_counts_and_concurrent_render_isolation(settings_factor
 
     monkeypatch.setattr(jinja2.Environment, "compile", spy)
     settings = settings_factory()
-    ctx = context()
+    ctx = context(settings)
     method = TemplateRenderMethod(settings)
     for i in range(5):
         out = run(method.execute(ctx, {"template": "Hello {{ n }}", "data": {"n": i}}))

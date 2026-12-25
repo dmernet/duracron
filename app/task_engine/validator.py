@@ -91,7 +91,7 @@ def _is_num(v: Any) -> bool:
 # ===========================================================================
 # Draft validation
 # ===========================================================================
-def validate_task_draft(raw: Any) -> list[dict]:
+def validate_task_draft(raw: Any, stream_limits=None) -> list[dict]:
     errors: list[dict] = []
     if not isinstance(raw, dict):
         return [_d(None, "", "INVALID_TYPE", "Task definition must be a JSON object")]
@@ -222,7 +222,7 @@ def validate_task_draft(raw: Any) -> list[dict]:
             if dc:
                 for field,code,msg in validate_source(config):
                     errors.append(_d(nid_for_err,field,code,msg))
-            _validate_node_config(nid_for_err, ntype, config, errors, dc)
+            _validate_node_config(nid_for_err, ntype, config, errors, dc, stream_limits)
 
     # edges
     edges = raw.get("edges")
@@ -263,7 +263,7 @@ def validate_task_draft(raw: Any) -> list[dict]:
     return errors
 
 
-def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: list[dict], dc=False) -> None:
+def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: list[dict], dc=False, stream_limits=None) -> None:
     allowed = CONFIG_KEYS_BY_TYPE[ntype]
     if dc and ntype=="loop":
         allowed=allowed|{"initial_state","update_state","condition","collect"}
@@ -438,7 +438,7 @@ def _validate_node_config(nid: Optional[str], ntype: str, cfg: dict, errors: lis
         return
     if ntype == "response":
         try:
-            check_config(cfg)
+            check_config(cfg, stream_limits=stream_limits)
         except EngineError as exc:
             errors.append(_d(nid, "config", "RESPONSE_CONFIG_INVALID", exc.message))
         for key in ("filename", "location", "status_code"):
@@ -650,7 +650,14 @@ def validate_graph(defn: TaskDefinition) -> list[dict]:
                 if not returned:
                     errors.append(_d(nid, "edges", "LOOP_BODY_NO_RETURN",
                                      f"loop body of '{nid}' must return to the loop node via an edge with target_port='body_return'"))
-                dfs(done_target, kind, scope, loop_node=loop_node, join=join, from_node=nid)
+                # The inner loop's done edge belongs to the enclosing scope.
+                done_port = defn.out_edges[(nid, "done")]["target_port"]
+                if done_port in returns:
+                    if kind != "loop" or done_target != loop_node:
+                        errors.append(_d(nid, "edges", "INVALID_BODY_RETURN",
+                                         "Loop completion must return to its nearest owning loop"))
+                else:
+                    dfs(done_target, kind, scope, loop_node=loop_node, join=join, from_node=nid)
             color[nid] = 2
             return
 
@@ -729,10 +736,11 @@ def validate_task_publish(
     *,
     resolve_method: Optional[Callable[[str, str], dict]] = None,
     get_task_version: Optional[Callable[[str, str], Optional[dict]]] = None,
+    stream_limits=None,
     max_subflow_depth: int = 10,
 ) -> list[dict]:
     """Full publish-level validation. Returns list of error detail dicts."""
-    errors = validate_task_draft(raw)
+    errors = validate_task_draft(raw, stream_limits)
     if errors:
         return errors
     defn = parse_definition(raw)

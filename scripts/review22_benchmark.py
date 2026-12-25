@@ -40,7 +40,8 @@ def pct(values: list[float]) -> dict:
         return {"count": 0}
     ordered = sorted(values)
     def at(q: float) -> float:
-        index = min(len(ordered) - 1, max(0, int(round(q * (len(ordered) - 1)))))
+        import math
+        index = math.ceil(q * len(ordered)) - 1
         return ordered[index]
     return {
         "count": len(ordered),
@@ -635,7 +636,7 @@ def function_plugin(plugin_id: str, function_id: str, version: str = "1.0.0") ->
         manifest_version=2, name=plugin_id, plugin_id=plugin_id, version=version,
         engine_api_version="^1.0",
         functions=[dict(function_id=function_id, version=version, entrypoint="functions:run",
-                        parameters=[], return_schema={"type": "string"})],
+                        parameters=[], errors=[], examples=[dict(args=[], result="ok")], return_schema={"type": "string"})],
     )
     files = {
         "manifest.json": json.dumps(manifest),
@@ -840,7 +841,30 @@ def p8_plan_simulation() -> dict:
 # ---------------------------------------------------------------------------
 # Stage 3: mixed file-backed workload, baseline vs candidate query plans
 # ---------------------------------------------------------------------------
-async def _run_workload(directory: str, history_runs: int, submissions: int = 60) -> dict:
+def seed_history(engine,history_runs,now):
+    # Seed recent history (not eligible for retention) and expired terminal runs.
+    with engine.db.transaction() as conn:
+        if history_runs:
+            conn.exec_driver_sql("""
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<:total)
+                INSERT INTO runs(run_id,task_id,task_version,definition_hash,trigger_source,status,
+                    subflow_depth,dependency_snapshot_json,response_committed,cancel_requested,
+                    created_at,updated_at,finished_at,version,run_kind)
+                SELECT 'hist'||i,'history','1','hash','api','success',0,'{}',0,0,
+                    :now-i*0.001,:now-i*0.001,:now-i*0.001,1,'production' FROM n
+            """, {"total": history_runs, "now": now})
+        expired_ids = []
+        for i in range(60):
+            rid = f"expired{i:03d}"
+            expired_ids.append(rid)
+            conn.execute(text(
+                "INSERT INTO runs(run_id,task_id,task_version,definition_hash,trigger_source,status,"
+                "subflow_depth,dependency_snapshot_json,response_committed,cancel_requested,"
+                "created_at,updated_at,finished_at,version,run_kind)"
+                " VALUES(:rid,'history','1','hash','api','success',0,'{}',0,0,:old,:old,:old,1,'production')"),
+                {"rid": rid, "old": now - 3 * 86400})
+
+async def _run_workload(directory: str, history_runs: int, submissions: int = 60, *, seeded=False) -> dict:
     from app.engine import Engine
     from tests.support import simple_log_task, edge, start_node, end_node, log_node, method_node
 
@@ -859,28 +883,17 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
     engine = Engine(settings)
     now = time.time()
     try:
-        # Seed recent history (not eligible for retention) and expired terminal runs.
-        with engine.db.transaction() as conn:
-            if history_runs:
-                conn.exec_driver_sql("""
-                    WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<:total)
-                    INSERT INTO runs(run_id,task_id,task_version,definition_hash,trigger_source,status,
-                        subflow_depth,dependency_snapshot_json,response_committed,cancel_requested,
-                        created_at,updated_at,finished_at,version,run_kind)
-                    SELECT 'hist'||i,'history','1','hash','api','success',0,'{}',0,0,
-                        :now-i*0.001,:now-i*0.001,:now-i*0.001,1,'production' FROM n
-                """, {"total": history_runs, "now": now})
-            expired_ids = []
-            for i in range(60):
-                rid = f"expired{i:03d}"
-                expired_ids.append(rid)
-                conn.execute(text(
-                    "INSERT INTO runs(run_id,task_id,task_version,definition_hash,trigger_source,status,"
-                    "subflow_depth,dependency_snapshot_json,response_committed,cancel_requested,"
-                    "created_at,updated_at,finished_at,version,run_kind)"
-                    " VALUES(:rid,'history','1','hash','api','success',0,'{}',0,0,:old,:old,:old,1,'production')"),
-                    {"rid": rid, "old": now - 3 * 86400})
-
+        if not seeded:
+            seed_history(engine,history_runs,now)
+        from sqlalchemy import event
+        statements=Counter()
+        @event.listens_for(engine.db.engine,"before_cursor_execute")
+        def count_sql(conn,cursor,statement,params,context,many):
+            statements[statement.strip().split()[0].upper()]+=1
+        with engine.db.read() as conn:
+            plans={name:[r[-1] for r in conn.execute(text("EXPLAIN QUERY PLAN "+query),params)]
+                   for name,query,params in (("retention",OLDEST_SQL,{"cut":now-86400}),("page",PAGE_SQL,{"offset":0}))}
+            pragmas={key:conn.exec_driver_sql("PRAGMA "+key).scalar() for key in ("journal_mode","busy_timeout","synchronous","foreign_keys")}
         # Idle SSE session owned by a long-lived claimed job (not counted with bench runs).
         engine.task_service.create_task(simple_log_task("idle_sse"))
         engine.task_service.publish("idle_sse", "1.0.0")
@@ -914,10 +927,21 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
         original_create = engine.run_service.create_run_from_task
         original_list = engine.run_service.list_runs
 
+        claims=[]
+        lost=[]
+        original_lost=engine.backend._lease_lost
+        def lease_lost(job,message):
+            lost.append(job.job_id)
+            return original_lost(job,message)
+        engine.backend._lease_lost=lease_lost
+
         def timed_claim(worker_id, lease_seconds):
             started = time.monotonic()
             try:
-                return original_claim(worker_id, lease_seconds)
+                job=original_claim(worker_id, lease_seconds)
+                if job:
+                    claims.append(job.job_id)
+                return job
             except Exception as exc:  # noqa: BLE001
                 with lock:
                     errors.append({"op": "claim", "error": type(exc).__name__, "message": str(exc)[:200]})
@@ -928,11 +952,13 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
 
         def timed_renew(job_id, worker_id, lease_version, lease_seconds):
             stamp = time.monotonic()
-            try:
-                return original_renew(job_id, worker_id, lease_version, lease_seconds)
-            finally:
-                with lock:
+            ok=original_renew(job_id, worker_id, lease_version, lease_seconds)
+            with lock:
+                if ok:
                     renewals.setdefault(job_id, []).append(stamp)
+                else:
+                    lost.append(job_id)
+            return ok
 
         def timed_create(*args, **kwargs):
             started = time.monotonic()
@@ -1021,6 +1047,8 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
         maintenance = engine.maintenance_status()
         recovery_counts = dict(engine.backend.recovery_counts)
         with engine.db.read() as conn:
+            slow_ids=conn.exec_driver_sql("SELECT job_id FROM execution_jobs JOIN runs USING(run_id) WHERE runs.task_id='slow' AND node_id='delay'").scalars().all()
+            events=conn.exec_driver_sql("SELECT e.run_id FROM execution_events e JOIN runs r USING(run_id) WHERE r.task_id='bench' AND event_type='RUN_SUCCEEDED'").scalars().all()
             statuses = dict(conn.execute(text(
                 "SELECT status,count(*) FROM runs WHERE task_id='bench' GROUP BY status")).all())
             succeeded_events = conn.scalar(text(
@@ -1039,11 +1067,10 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
             total_reported = original_list(page=1, page_size=20,
                                            filters={"task_id": "bench"})["total"]
         heartbeat_delays = []
-        for stamps in renewals.values():
+        for jid in slow_ids:
+            stamps=renewals.get(jid,[])
             for a, b in zip(stamps, stamps[1:]):
                 heartbeat_delays.append(max(0.0, (b - a - 0.05) * 1000))
-            if stamps:
-                heartbeat_delays.append(0.0)
 
         lock_waits = [max(0.0, row.get("lock_wait_ms", 0.0))
                       for row in timing_samples.get("transaction", [])]
@@ -1066,6 +1093,10 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
                 "idle_sse": True,
                 "retention_days": 1,
             },
+            "raw":dict(submit=submit_times,claim=claimed,list=list_times,renewals=renewals,delay_jobs=slow_ids,
+                       heartbeat=heartbeat_delays,wait=lock_waits,hold=[r["total_ms"]-r["lock_wait_ms"]-r["enqueue_ms"] for r in timing_samples["transaction"]],
+                       claims=claims,lost=lost,submitted=created_ids,events=events),
+            "sql":dict(statements),"plans":plans,"pragmas":pragmas,
             "submission": pct(submit_times),
             "claim": pct(claimed),
             "list_api": pct(list_times),
@@ -1094,7 +1125,7 @@ async def _run_workload(directory: str, history_runs: int, submissions: int = 60
                 "run_succeeded_events": succeeded_events,
                 "expired_runs_remaining": expired_left,
                 "idle_sse_state": stream_state[0] if stream_state else None,
-                "duplicate_claims": len(claim_times) - len(claimed),
+                "duplicate_claims": len(claims) - len(set(claims)),
                 "pagination": {
                     "total_reported": total_reported,
                     "paged": len(page_ids),

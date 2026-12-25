@@ -1,0 +1,16 @@
+{
+  "key": "templates",
+  "table": "demo_templates",
+  "revision": 1,
+  "columns": [
+    {
+      "name": "id",
+      "type": "integer",
+      "primary": true
+    },
+    {
+      "name": "body",
+      "type": "text"
+    }
+  ]
+}

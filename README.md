@@ -49,6 +49,28 @@ docs/                    Architecture, API, task specification, plugin developme
 Dockerfile / .dockerignore / requirements*.txt / pytest.ini / alembic.ini
 ```
 
+## Install with pip
+
+From the repository root with Python 3.11 or later, create a virtual environment
+and install the package. On Windows, activate with `.venv\Scripts\Activate.ps1` in PowerShell.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install .
+duracron check
+duracron serve --host 127.0.0.1
+```
+
+Open [the API docs](http://127.0.0.1:8000/docs). The server applies migrations
+before startup. Add `--seed-examples` to load the sample workflows and plugin.
+For separate setup steps, run `duracron migrate` followed by `duracron seed-examples`.
+Use the same working directory for each command or set absolute paths for
+`ENGINE_DATA_DIR` and `ENGINE_PLUGIN_DIR`. Configure `ENGINE_ADMIN_TOKEN` before
+exposing the management API to other users.
+
+For development, install with `python -m pip install -e '.[dev]'`.
+
 ## Quick Start (Local)
 
 Requires Python 3.11+ (developed and verified on 3.13); no system-level dependencies.
@@ -185,5 +207,9 @@ Coverage includes API contracts and authentication, Task draft/publish validatio
 - Plugins are trusted in-process Python code with no sandbox; `pip install` is not executed at runtime, so packages in a plugin's `requirements.txt` must be preinstalled in the image/environment (missing packages mark the plugin `failed`).
 - `core.http_request` has no built-in retry (`retry_policy.max_attempts=1`); configure node-level `retry` when retries are needed.
 - Configure webhook authentication, IP allowlists and rate limits per route. Restrict management endpoints to trusted networks.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for the full license text.
 
 See [Response kit and workflow examples](docs/response_kit_walkthrough.md).

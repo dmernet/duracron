@@ -127,7 +127,7 @@ Runtime:
 - Cases are evaluated in order; the first matching `case_id` is the outlet port; if none match, the `default` port is taken. All `case_id` ports and the `default` port must have outgoing edges.
 - Output: `{"matched": "<case_id>" | "default", "port": "<same as matched>"}`.
 
-### 2.5 `loop` (`for_each` only)
+### 2.5 `loop`
 
 ```json
 {
@@ -145,12 +145,12 @@ Runtime:
 
 | Key | Constraint |
 | --- | --- |
-| `mode` | Required; DuraCron accepts only `"for_each"` (other values: `UNSUPPORTED_VALUE`) |
-| `collection` | Required value expression; must resolve to an array at runtime, otherwise node fails `EXPRESSION_TYPE_ERROR` |
+| `mode` | Required. Legacy accepts `for_each`. [dc1 loops](architecture.md) also accept `while` and `do_while` |
+| `collection` | Required for `for_each`. Must resolve to an array at runtime, otherwise node fails `EXPRESSION_TYPE_ERROR` |
 | `item_variable` / `index_variable` | Optional valid identifiers (default `item` / `index`, semantic only; context is read via `loop.item` / `loop.index`) |
 | `max_iterations` | Required integer ≥ 1; effective limit = `min(max_iterations, ENGINE_MAX_LOOP_ITERATIONS)` |
 
-Ports: `body` (iteration body entry) and `done` (continue after traversal). Nodes inside the body must return to the loop node through an edge with `target_port="body_return"` (otherwise publish validation reports `LOOP_BODY_NO_RETURN`); `body_return` edges may only appear inside that loop's iteration body (otherwise `INVALID_BODY_RETURN`).
+Ports: `body` (iteration body entry) and `done` (continue after traversal). In legacy Tasks, nodes inside the body must return to the loop node through an edge with `target_port="body_return"` (otherwise publish validation reports `LOOP_BODY_NO_RETURN`); `body_return` edges may only appear inside that loop's iteration body (otherwise `INVALID_BODY_RETURN`).
 
 Runtime:
 - Empty `collection`: the node succeeds immediately with output `{"items": [], "count": 0, "iterations": []}` and continues via `done`.
@@ -352,8 +352,8 @@ After draft validation passes, constrained graph structure (`validate_graph`) an
 | Entry | Exactly one `start`; `entry_node_id` must point to it (`ENTRY_NODE_INVALID`, `MULTIPLE_START_NODES`) |
 | Reachability | All nodes must be reachable from `start` (`UNREACHABLE_NODE`) |
 | Outlet completeness | Every allowed outlet of every node must have an edge (`MISSING_OUTLET`); each outlet may have only one edge (`DUPLICATE_OUTLET`); `source_port` must belong to the node's allowed ports (`INVALID_PORT`) |
-| Target ports | `start` cannot be a target (`INVALID_TARGET`); ordinary nodes accept only `target_port="in"`; loops accept only `in`/`body_return`; joins accept only their `branch_id`s (`INVALID_TARGET_PORT`) |
-| Controlled loops | Only loops may form cycles via `body`/`body_return`; other cycles report `BACK_EDGE_NOT_ALLOWED`; a loop body must have a `body_return` edge (`LOOP_BODY_NO_RETURN`), and `body_return` edges may only originate inside that loop's iteration body (`INVALID_BODY_RETURN`) |
+| Target ports | `start` cannot be a target (`INVALID_TARGET`); ordinary nodes accept only `target_port="in"`; loops accept `in`/`body_return` and dc1 adds `continue`/`break`; joins accept only their `branch_id`s (`INVALID_TARGET_PORT`) |
+| Controlled loops | For legacy Tasks, only loops may form cycles via `body`/`body_return`; other cycles report `BACK_EDGE_NOT_ALLOWED`; a loop body must have a `body_return` edge (`LOOP_BODY_NO_RETURN`), and `body_return` edges may only originate inside that loop's iteration body (`INVALID_BODY_RETURN`) |
 | Scopes | Nodes cannot be shared across or escape scopes (`SCOPE_ESCAPE`); `end` is not allowed inside a loop iteration body or parallel branch (`END_IN_CONTROL_SCOPE`); `parallel.join` must be reachable only from its parallel's branches (`CROSS_SCOPE_JOIN`) |
 | Parallel | Each `parallel` needs exactly one join (`PARALLEL_JOIN_MISSING` / `MULTIPLE_PARALLEL_JOINS`); every branch must reach the join (`BRANCH_NOT_JOINED`) |
 | Methods | Every method node's `method_id@method_version` must resolve in the registry (`METHOD_NOT_FOUND`, `METHOD_VERSION_NOT_FOUND`, `METHOD_DISABLED`; at publish the method must be `available` and its provider loaded) |

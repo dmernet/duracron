@@ -1,7 +1,7 @@
 {
   "task_id": "demo_sse",
   "name": "demo_sse",
-  "task_version": "1.0.0",
+  "task_version": "1.1.0",
   "path": "demo/sse",
   "http_method": "POST",
   "config": {}

@@ -92,6 +92,7 @@ class SQLiteDatabaseBackend:
                 conn.exec_driver_sql("BEGIN IMMEDIATE")
                 begin_ms = (time.monotonic() - begin_started) * 1000
                 try:
+                    retired = conn.info["retire_work"] = set()
                     yield conn
                 except BaseException:
                     end_started = time.monotonic()
@@ -107,6 +108,8 @@ class SQLiteDatabaseBackend:
                     end_ms = (time.monotonic() - end_started) * 1000
             finally:
                 if conn is not None:
+                    if not conn.invalidated:
+                        conn.info.pop("retire_work", None)
                     conn.close()
                 finished = time.monotonic()
                 self.timings.record(
@@ -118,6 +121,10 @@ class SQLiteDatabaseBackend:
                     end_ms=end_ms,
                     total_ms=(finished - started) * 1000,
                 )
+
+        if hasattr(self,"workdirs"):
+            for rid in retired:
+                self.workdirs.retire((rid,))
 
     @contextmanager
     def read(self) -> Iterator[Connection]:

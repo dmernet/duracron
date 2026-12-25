@@ -300,7 +300,7 @@ class BundleService:
         if not (isinstance(tver, str) and re.match(r"^\d+\.\d+\.\d+$", tver)):
             findings.append({"field": "version", "code": "VALIDATION_FAILED", "message": "version must be semver"})
         from app.task_engine.validator import validate_task_draft
-        draft_errors = validate_task_draft(content)
+        draft_errors = validate_task_draft(content, self.settings.stream_limits)
         if not draft_errors and (content.get("settings") or {}).get("expression_language") == "dc1":
             from app.functions.registry import bind
             try:

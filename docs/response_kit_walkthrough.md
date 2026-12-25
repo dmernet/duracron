@@ -22,13 +22,13 @@ kit=docs/examples/response-kit
 admin() { curl -fsS -H "Authorization: Bearer ${ENGINE_ADMIN_TOKEN:-}" "$@"; }
 publish() {
   admin --json "@$1" "$base/tasks" &&
-  admin -X POST "$base/tasks/$(jq -r .task_id "$1")/versions/1.0.0/publish"
+  admin -X POST "$base/tasks/$(jq -r .task_id "$1")/versions/$(jq -r .version "$1")/publish"
 }
 install_route() {
   publish "$kit/$1.json" && admin --json "@$kit/$1.route.json" "$base/routes"
 }
 admin -F "file=@$kit/response_kit.zip" "$base/plugins/upload"
-plugin=/plugins/response_kit/versions/1.0.0
+plugin=/plugins/response_kit/versions/1.1.0
 admin -X POST "$base$plugin/enable"
 for mode in text binary empty redirect page stream sse; do install_route "$mode" || break; done
 ```
@@ -41,7 +41,7 @@ curl -sS "$base/webhooks/demo/binary" | od -An -tx1
 curl -i "$base/webhooks/demo/empty"
 curl -i "$base/webhooks/demo/redirect"
 curl -i "$base/webhooks/demo/page"
-curl -I "$base/assets/response_kit/1.0.0/mark.png"
+curl -I "$base/assets/response_kit/1.1.0/mark.png"
 curl -N -X POST "$base/webhooks/demo/stream"
 curl -N -X POST "$base/webhooks/demo/sse"
 ```
@@ -107,3 +107,5 @@ Use core.http_request version 1.1.0 for ordered form fields, multipart or artifa
 Run python -m pytest -q with loopback binding enabled. For the browser smoke test install Playwright and Chrome locally and run node tools/debugger/tests/live.cjs. Repeat the stream tests through your own ingress before deployment. Local transport tests cannot establish proxy buffering or production recovery behavior.
 
 For a local Debugger opened from file://, set ENGINE_CORS_ORIGINS to the literal string null on the isolated test instance before startup. A wildcard configuration does not expose resume credentials to browser JavaScript. For hosted use, configure the exact trusted origin. In Methods open Functions and expand Preview built-in expressions. Submit the default sample to verify the result 2024-02-01. Use disposable inputs.
+
+Version 1.1.0 keeps the original Task IDs. Keep existing 1.0.0 pins installed during upgrades. The report reads the public fixture title and a trusted demo_templates row with id 1. Only an empty lookup falls back to the private page template. A query failure, null body or invalid placeholder fails rendering. Never populate these anonymous pages with account data. Set the demo_pages title to Ready to compare the two UTF-8 responses byte for byte.

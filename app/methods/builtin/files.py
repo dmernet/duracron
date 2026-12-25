@@ -74,11 +74,29 @@ class FileAction(BaseMethod):
 
     async def execute(self, context, inputs):
         try:
-            return await asyncio.to_thread(self.run, context, inputs)
+            if context.node_test_request_id:
+                return await context.work_scope.run_test_file(self.run, context, inputs)
+            return await self._execute_run(context, inputs)
         except OSError as exc:
             raise MethodBusinessError(
                 "FILE_WRITE_FAILED" if self.side_effect else "FILE_PATH_INVALID", "File operation failed"
             ) from exc
+
+    async def _execute_run(self, context, inputs):
+        scope = context.work_scope.acquire()
+
+        def run():
+            try:
+                return self.run(context, inputs)
+            finally:
+                scope.release()
+
+        try:
+            future = asyncio.get_running_loop().run_in_executor(None, run)
+        except BaseException:
+            scope.release()
+            raise
+        return await asyncio.shield(future)
 
     def run(self, ctx, d):
         base = _run_dir(self.settings, ctx)

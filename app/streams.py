@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 import secrets
 import threading
@@ -13,26 +12,12 @@ from collections import deque
 from sqlalchemy import text
 from starlette.responses import Response, StreamingResponse
 
+from app.core.config import STREAM_DEFAULTS as DEFAULTS
 from app.core.errors import EngineError
 from app.methods.base import MethodBusinessError
 from app.storage.models import stream_events, stream_sessions
 
 LIVE = ("stream", "sse")
-DEFAULTS = dict(
-    stream_max_active=32,
-    stream_max_subscribers=64,
-    stream_max_chunk_bytes=65536,
-    stream_raw_queue_bytes=262144,
-    stream_send_timeout_seconds=10,
-    stream_idle_seconds=60,
-    stream_max_seconds=600,
-    stream_max_bytes=16777216,
-    sse_heartbeat_seconds=15,
-    sse_max_events=10000,
-    sse_retention_seconds=900,
-    sse_store_max_bytes=268435456,
-)
-
 
 def options(mode, values, limits=DEFAULTS):
     base = dict(idle_seconds=limits["stream_idle_seconds"], max_seconds=limits["stream_max_seconds"])
@@ -71,20 +56,14 @@ class RawQueue(deque):
 
 
 class StreamService:
-    def __init__(self, db, expire_tx):
+    def __init__(self, db, expire_tx, limits):
         self.expire_tx = expire_tx
         self.db = db
         self.epoch = secrets.token_hex(16)
         self.attached = {}
         self.queues = {}
         self.lock = threading.RLock()
-        self.limits = {k: int(os.getenv("ENGINE_" + k.upper(), v)) for k, v in DEFAULTS.items()}
-        if (
-            min(self.limits.values()) < 1
-            or self.limits["stream_raw_queue_bytes"] < self.limits["stream_max_chunk_bytes"]
-        ):
-            raise ValueError("Invalid stream limits")
-        options("sse", {}, self.limits)
+        self.limits = limits
         self.accepting = True
 
     def open(self, conn, run, out, now):

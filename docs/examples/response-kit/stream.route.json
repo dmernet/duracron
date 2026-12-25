@@ -1,7 +1,7 @@
 {
   "task_id": "demo_stream",
   "name": "demo_stream",
-  "task_version": "1.0.0",
+  "task_version": "1.1.0",
   "path": "demo/stream",
   "http_method": "POST",
   "config": {}

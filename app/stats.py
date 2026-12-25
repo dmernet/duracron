@@ -150,6 +150,8 @@ def run_retention(db: DatabaseBackend, settings: Any, artifact_service: Any) -> 
             # Mark first so interrupted or failed file removal can be retried by sweep().
             conn.execute(text("UPDATE artifacts SET run_id=NULL, expires_at=:now WHERE run_id=:rid"),
                          {"rid": rid, "now": now_ts()})
+            from app.core.workdirs import after_commit
+            after_commit(conn,rid)
             conn.execute(text("DELETE FROM runs WHERE run_id=:rid"), {"rid": rid})
         for ar in art_rows:
             try:

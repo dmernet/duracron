@@ -1,7 +1,7 @@
 {
   "task_id": "demo_report",
   "name": "demo_report",
-  "task_version": "1.0.0",
+  "task_version": "1.1.0",
   "path": "demo/report",
   "http_method": "GET",
   "config": {}

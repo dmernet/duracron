@@ -2,14 +2,14 @@
   "plugin_id": "response_kit",
   "name": "Response kit",
   "description": "Local demo",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "engine_api_version": "^1.0",
   "entrypoint": "__init__.py",
   "methods": [
     {
       "method_id": "demo.generate",
       "name": "generate",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "entrypoint": "demo:generate",
       "input_schema": {
         "type": "object"
@@ -28,8 +28,27 @@
     {
       "method_id": "demo.render",
       "name": "render",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "entrypoint": "demo:render",
+      "input_schema": {
+        "type": "object"
+      },
+      "output_schema": {
+        "type": "object"
+      },
+      "timeout": 10,
+      "retry_policy": {
+        "max_attempts": 1,
+        "delay_seconds": 0
+      },
+      "idempotency": "none",
+      "side_effect": false
+    },
+    {
+      "method_id": "demo.render_row",
+      "name": "render_row",
+      "version": "1.1.0",
+      "entrypoint": "demo:render_row",
       "input_schema": {
         "type": "object"
       },
@@ -51,10 +70,12 @@
   ],
   "resources": {
     "schemas": [
-      "resources/schemas/pages.json"
+      "resources/schemas/pages.json",
+      "resources/schemas/templates.json"
     ],
     "seeds": [
-      "resources/seeds/home.json"
+      "resources/seeds/home.json",
+      "resources/seeds/result.json"
     ]
   }
 }

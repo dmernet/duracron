@@ -14,3 +14,7 @@ __pycache__/
 *.sqlite*
 *.log
 .coverage
+
+/build/
+/dist/
+/*.egg-info/

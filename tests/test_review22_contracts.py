@@ -197,14 +197,14 @@ def test_live_stream_requires_stream_capability(api):
     client, engine = api.client, api.engine
     root = Path(__file__).resolve().parents[1] / "docs/examples/response-kit"
     assert upload_plugin(client, (root / "response_kit.zip").read_bytes()).status_code == 201
-    assert client.post("/plugins/response_kit/versions/1.0.0/enable").status_code == 200
+    assert client.post("/plugins/response_kit/versions/1.1.0/enable").status_code == 200
     import json
 
     publish(client, json.loads((root / "sse.json").read_text()))
     backend = MinimalBackend()
     service = RunService(engine.db, engine.settings, engine.registry, backend, engine.task_service)
     with pytest.raises(EngineError) as error:
-        service.create_run_from_task("demo_sse", "1.0.0", {}, trigger_source="webhook")
+        service.create_run_from_task("demo_sse", "1.1.0", {}, trigger_source="webhook")
     assert error.value.code == "STREAMING_UNSUPPORTED"
     assert error.value.http_status == 409
     assert backend.calls == []

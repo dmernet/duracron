@@ -64,6 +64,8 @@ class Engine:
         self.settings.ensure_dirs()
         self.db = self._track(factories.database(self.settings.database_url))
         self.db.create_all()  # idempotent schema check (alembic migrations are additive)
+        from app.core.workdirs import Workdirs
+        self.db.workdirs = self._track(Workdirs(self.settings, self.db))
         self.business = self._track(factories.business(self.settings.business_database_url))
         if hasattr(self.business, "plan_temp_bytes"):
             self.business.plan_temp_bytes = self.settings.business_plan_temp_bytes
@@ -142,6 +144,7 @@ class Engine:
         await asyncio.to_thread(self.bundle_service.plans.recover)
         await asyncio.to_thread(self.backend.streams.sweep)
         await asyncio.to_thread(self.recovery.run_once)
+        await asyncio.to_thread(self.db.workdirs.sweep)
         # 3) workers, periodic recovery, scheduler
         await self.worker_pool.start()
         self.backend.started = True
@@ -170,6 +173,8 @@ class Engine:
                     next_at += period
                 state["running"] = True
                 started = time.monotonic()
+                if name == "streams":
+                    await asyncio.to_thread(self.db.workdirs.maintain)
                 work = loop.run_in_executor(None, callback)
                 try:
                     await asyncio.shield(work)

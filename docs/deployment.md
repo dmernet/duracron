@@ -26,8 +26,8 @@ This document covers environment variables, Docker build/run, Alembic migrations
 | `ENGINE_DATABASE_URL` | `sqlite:///<data_dir>/engine.db` | DuraCron DB URL; SQLite files only (`sqlite:///...` or `sqlite+pysqlite:///...`); `:memory:` rejected |
 | `ENGINE_BUSINESS_DATABASE_URL` | `business.db` next to engine DB | Business DB used by `core.db_query` / `core.db_execute` |
 | `ENGINE_PLUGIN_DIR` | `/app/plugins` in container (when `/app` exists), else `./plugins` | Plugin install/backup/staging directory |
-| `ENGINE_RUN_MIGRATIONS` | `true` | Entrypoint only: runs `python -m alembic -c /app/alembic.ini upgrade head` before startup when `true`; skips otherwise |
-| `ENGINE_SEED_EXAMPLES` | `false` | Entrypoint only: runs `python scripts/seed_examples.py` (idempotent) after migrations and before the server starts. If seeded later via `docker exec`, restart the container to load plugin methods |
+| `ENGINE_RUN_MIGRATIONS` | `true` | The container entrypoint and CLI run `python -m alembic -c /app/alembic.ini upgrade head` before startup when `true`; skips otherwise |
+| `ENGINE_SEED_EXAMPLES` | `false` | The container entrypoint and CLI run `python scripts/seed_examples.py` (idempotent) after migrations and before the server starts. If seeded later via `docker exec`, restart the container to load plugin methods |
 | `ENGINE_CORS_ORIGINS` | Empty (disabled) | Comma-separated origins or `*`, e.g. `null` (file:// pages) or `null,http://localhost:5173`. Enables CORS headers on the API with all methods/headers allowed, no credentials (`allow_credentials=false`), and preflight support. Debugging only; restrict origins in production |
 | `ENGINE_DEBUG_DB_API` | `false` | Enables read-only DB inspection endpoints `/debug/db/tables`, `/debug/db/tables/{table}`, `/debug/db/query` for the debug console Database page. Disabled by default; admin-token protected; SQLite `mode=ro` + `query_only` + authorizer allowlist; single `SELECT / WITH / EXPLAIN` only (max 500 rows) |
 | `ENGINE_LOG_LEVEL` | `INFO` | Log level (`DEBUG` / `INFO` / `WARNING` / `ERROR`) |
@@ -262,7 +262,7 @@ Restore: stop the container, replace `engine.db` (remove leftover `-wal`/`-shm` 
 - `core.http_request` defaults to `retry_policy.max_attempts=1` (no built-in retry); configure `config.retry` on task method nodes when needed. Non-2xx status codes are normal output, not failures (transport errors/timeouts excepted).
 - Configure per-route webhook authentication and rate limits; deploy behind a gateway/internal network. Always set `ENGINE_ADMIN_TOKEN` for management APIs and terminate HTTPS at a proxy (`--proxy-headers` is enabled in the entrypoint).
 - `/runs/{id}/resume` requires explicit `{"confirm_side_effect": true}` for `SIDE_EFFECT_UNCONFIRMED`; late commits from stale workers are rejected by fencing tokens after resume.
-- core loops support `for_each` only; `parallel.join` supports `wait_policy="all"` only; Task `output_schema` is declarative only and not enforced.
+- legacy loops support `for_each`. dc1 adds `while` and `do_while`. `parallel.join` supports `wait_policy="all"` only; Task `output_schema` is declarative only and not enforced.
 - Automated tests: 103 (`python -m pytest -q`). Docker image build, container startup, health checks, example seeding, webhook behavior, restart persistence, and the optional debug DB API were verified on Docker 29.9.2 (see §4.1). The static debug console was verified end-to-end with headless Chrome against a local engine (connection, queue, run details, task validation/run, plugin/method/route/schedule views, webhook/API debugging, database browsing, SQL queries, and write-SQL rejection).
 
 ## 10. Troubleshooting
@@ -286,3 +286,32 @@ Restore: stop the container, replace `engine.db` (remove leftover `-wal`/`-shm` 
 | Log output shows `Logging error` | Legacy placeholder bug fixed in this version; when adding logs always use `logger.info("msg %s", kv({...}))` |
 
 See [Response kit and workflow examples](response_kit_walkthrough.md).
+
+## Work volume and upgrade preflight
+
+Stop the previous instance and its workers and children. Verify no other container mounts its dedicated volume and no host process uses it. For native service restarts verify the entire old process group has exited. Refuse an overlapping start or uncertain ownership. The startup sweep assumes exclusive use. No process lock is acquired.
+
+Inspect ENGINE_SCRIPT_WORKDIR (default data_dir/work) while stopped. On POSIX only the dedicated root should be owned by the effective service UID with mode 0700. Correct that directory alone if necessary. Do not recursively change permissions. Keep it separate from plugins, artifacts and both database files. The final component cannot be a link. Even with scripts disabled startup probes exclusive creation, writing and removal. Terminal Run files are removed after commit and last release. Interrupted Runs retain files. Startup retries terminal and missing Runs and removes recognized node-test leftovers older than 24 hours.
+
+After a populated upgrade or bulk load, before resuming traffic, run `python -m scripts.review23_optimize PATH --cut UNIX_SECONDS` offline with the retention cutoff. On an empty install schedule this after reaching 50000 Runs. Inspect ordered IDs and plans before and after reopening. The command records the plan after bounded optimization and, when necessary, a full analysis of ix_runs_retention. If SQLite still sorts, it also refreshes ix_runs_status statistics offline and records both outcomes. Startup and scheduled engine maintenance never do so.
+
+## Stream limits
+
+Settings reads the following positive ASCII decimal integers once per instance. Only unset values use defaults. Leading zeros are accepted. The raw queue must hold one maximum chunk. Heartbeat must be shorter than idle time, which cannot exceed maximum duration.
+
+| Variable | Default |
+| --- | ---: |
+| ENGINE_STREAM_MAX_ACTIVE | 32 |
+| ENGINE_STREAM_MAX_SUBSCRIBERS | 64 |
+| ENGINE_STREAM_MAX_CHUNK_BYTES | 65536 |
+| ENGINE_STREAM_RAW_QUEUE_BYTES | 262144 |
+| ENGINE_STREAM_SEND_TIMEOUT_SECONDS | 10 |
+| ENGINE_STREAM_IDLE_SECONDS | 60 |
+| ENGINE_STREAM_MAX_SECONDS | 600 |
+| ENGINE_STREAM_MAX_BYTES | 16777216 |
+| ENGINE_SSE_HEARTBEAT_SECONDS | 15 |
+| ENGINE_SSE_MAX_EVENTS | 10000 |
+| ENGINE_SSE_RETENTION_SECONDS | 900 |
+| ENGINE_SSE_STORE_MAX_BYTES | 268435456 |
+
+The container entrypoint and `duracron serve` read ENGINE_RUN_MIGRATIONS and ENGINE_SEED_EXAMPLES. The CLI options `--no-migrate` and `--seed-examples` override their respective environment flags. Only lowercase `true` enables a nonempty flag. Unset or empty enables migrations and skips seeding. Failed migration stops startup.

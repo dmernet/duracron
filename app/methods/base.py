@@ -94,6 +94,9 @@ class MethodContext:
     redaction: set = field(default_factory=set)
     secret_refs: list = field(default_factory=list)
 
+    node_test_request_id: Optional[str] = None
+    work_scope: Any = None
+
     # --- cooperative cancellation ------------------------------------------
     def is_cancelled(self) -> bool:
         return self.cancel_event.is_set()

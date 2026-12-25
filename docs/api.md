@@ -322,3 +322,9 @@ Management endpoints require the configured admin bearer token. GET /api/v1/func
 | STREAM_EXPIRED | Replay data is no longer available. |
 
 GET /api/v1/functions/{function_id}/versions/{version}/usages lists published dependency records, including deprecated Task versions. GET /tasks/{task_id}/versions/{version}/export?include_functions=true returns the original definition, definition_hash and a functions map keyed by qualified ID. The default export remains the original Task JSON. When importing a portable copy, set settings.function_versions from each map entry's version and verify provider identities before publication. Keep the original hash for provenance.
+
+### Function discovery and upgrades
+
+GET /api/v1/functions returns ordered parameters with schemas and optional defaults, return_schema, declared errors and examples. A variadic tail accepts zero or more values of its items schema. Date-time and decimal examples serialize intermediate values as ISO strings and decimal strings. Date examples assume epoch zero in UTC. New revision 2 function exports must supply all four descriptors, including an explicit errors array and at least one args/result example. Validation does not invoke providers.
+
+The list computes descriptor_complete and missing_fields without rewriting installed versions. Run `python -m scripts.review23_catalog` against the configured database before installing new packages. Exit 0 means complete, 1 lists partial pins including disabled providers, and 2 indicates scan failure. Keep partial versions for pinned replay and report them individually until replaced and rescanned.

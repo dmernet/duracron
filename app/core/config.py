@@ -1,6 +1,9 @@
 """Engine configuration (environment-driven, see spec section 15)."""
 from __future__ import annotations
 
+from types import MappingProxyType
+from collections.abc import Mapping
+import re
 import json
 import os
 from dataclasses import dataclass, field, replace
@@ -109,6 +112,38 @@ DEFAULT_TIMEOUT_BODY = {
 }
 
 
+STREAM_DEFAULTS = MappingProxyType(
+    dict(
+        stream_max_active=32,
+        stream_max_subscribers=64,
+        stream_max_chunk_bytes=65536,
+        stream_raw_queue_bytes=262144,
+        stream_send_timeout_seconds=10,
+        stream_idle_seconds=60,
+        stream_max_seconds=600,
+        stream_max_bytes=16777216,
+        sse_heartbeat_seconds=15,
+        sse_max_events=10000,
+        sse_retention_seconds=900,
+        sse_store_max_bytes=268435456,
+    )
+)
+
+
+def _stream_limits():
+    values = {}
+    for key, default in STREAM_DEFAULTS.items():
+        name = "ENGINE_" + key.upper()
+        raw = os.environ.get(name, str(default))
+        if not re.fullmatch("[0-9]+", raw):
+            raise ValueError(f"{name} requires an unsigned decimal integer")
+        try:
+            values[key] = int(raw, 10)
+        except ValueError as exc:
+            raise ValueError(f"Invalid {name}") from exc
+    return values
+
+
 @dataclass
 class Settings:
     host: str = "0.0.0.0"
@@ -206,6 +241,7 @@ class Settings:
     script_timeout_seconds: int = 300
     script_output_max_bytes: int = 262144
     script_workdir: str = ""
+    stream_limits: Mapping[str,int] = field(default_factory=dict)
     script_env_allowlist: str = "PATH,LANG,TZ"
     python_executable: str = ""
 
@@ -221,6 +257,21 @@ class Settings:
         validate_files(self.database_url, self.business_database_url)
 
     def __post_init__(self) -> None:
+        limits = {**STREAM_DEFAULTS, **self.stream_limits}
+        for key, value in limits.items():
+            if key not in STREAM_DEFAULTS or type(value) is not int or value <= 0:
+                raise ValueError(f"Invalid ENGINE_{key.upper()}")
+        if limits["stream_raw_queue_bytes"] < limits["stream_max_chunk_bytes"]:
+            raise ValueError("ENGINE_STREAM_RAW_QUEUE_BYTES must cover ENGINE_STREAM_MAX_CHUNK_BYTES")
+        if (
+            not limits["sse_heartbeat_seconds"]
+            < limits["stream_idle_seconds"]
+            <= limits["stream_max_seconds"]
+        ):
+            raise ValueError(
+                "Require ENGINE_SSE_HEARTBEAT_SECONDS < ENGINE_STREAM_IDLE_SECONDS <= ENGINE_STREAM_MAX_SECONDS"
+            )
+        self.stream_limits = MappingProxyType(limits)
         from app.assets import origin
         public, assets = origin(self.public_base_url), origin(self.asset_base_url)
         if self.asset_active_content and (not public or not assets or public == assets):
@@ -258,6 +309,8 @@ class Settings:
         return sqlite_path_from_url(self.database_url)
 
     def ensure_dirs(self) -> None:
+        from .workdirs import prepare
+        prepare(self)
         Path(self.data_dir).mkdir(parents=True, exist_ok=True)
         Path(self.plugin_dir).mkdir(parents=True, exist_ok=True)
         Path(self.engine_db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -276,6 +329,7 @@ class Settings:
             "/app/plugins" if os.path.isdir("/app") else str(Path.cwd() / "plugins")
         )
         s = cls(
+            stream_limits=_stream_limits(),
             host=_env_str("ENGINE_HOST", "0.0.0.0"),
             port=_env_int("ENGINE_PORT", 8000),
             database_url=os.environ.get("ENGINE_DATABASE_URL", default_db),

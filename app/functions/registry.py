@@ -139,24 +139,51 @@ def validate_exports(manifest, semver):
         require(semver(f["version"]) and (fid, f["version"]) not in seen)
         seen.add((fid, f["version"]))
         require(re.fullmatch(r"\w+(?:\.\w+)*:\w+", f["entrypoint"]))
-        require(isinstance(f["parameters"], list) and not validate_schema_structure(f["return_schema"]))
-        names = set()
-        optional = False
-        for p in f["parameters"]:
-            require(
-                isinstance(p["name"], str)
-                and p["name"] not in names
-                and not validate_schema_structure(p["schema"])
-            )
-            names.add(p["name"])
-            if "default" in p:
-                optional = True
-                require(not validate_schema(p["schema"], p["default"]))
+        require(not missing_fields(f))
+        require("missing_fields" not in f and "descriptor_complete" not in f)
+
+
+def missing_fields(f):
+    """Independent field diagnostics for installed and incoming manifests."""
+    missing = []
+    for key in ("parameters", "return_schema", "errors", "examples"):
+        try:
+            value = f[key]
+            if key == "parameters":
+                require(isinstance(value, list))
+                names = set()
+                optional = False
+                for p in value:
+                    name = p["name"]
+                    require(isinstance(name, str) and name.strip() and name not in names)
+                    names.add(name)
+                    require(not validate_schema_structure(p["schema"]))
+                    if "default" in p:
+                        optional = True
+                        require(not validate_schema(p["schema"], p["default"]))
+                    else:
+                        require(not optional)
+            elif key == "return_schema":
+                require(not validate_schema_structure(value))
+            elif key == "errors":
+                require(isinstance(value, list) and all(isinstance(e, str) and e.strip() for e in value))
+                require(len(value) == len(set(value)))
             else:
-                require(not optional)
-        for ex in f.get("examples", []):
-            arguments(f, ex["args"])
-            require(not validate_schema(f["return_schema"], ex["result"]))
+                require(isinstance(value, list) and value)
+                for ex in value:
+                    require(isinstance(ex, dict) and isinstance(ex["args"], list) and "result" in ex)
+                    if "parameters" not in missing:
+                        arguments(f, ex["args"])
+                    if "return_schema" not in missing:
+                        require(not validate_schema(f["return_schema"], ex["result"]))
+        except (KeyError, TypeError, ValueError, EngineError, IndexError, AttributeError):
+            missing.append(key)
+    return missing
+
+
+def discovery(row):
+    missing = [] if row["provider_type"] == "builtin" else missing_fields(row)
+    return dict(row, descriptor_complete=not missing, missing_fields=missing)
 
 
 def arguments(f, args):
@@ -190,9 +217,11 @@ def _plugin_rows(conn, providers=None):
 
 
 def catalog(conn, providers=None):
+    from .descriptors import BUILTINS
     for name in sorted(NAMES):
         yield dict(
             function_id=name,
+            **BUILTINS[name],
             signature=name + "(" + ", ".join(SIGNATURES[name]) + ")",
             version="1.0.0",
             provider_id="core",
@@ -259,7 +288,7 @@ def bind(conn, raw):
         f = matches[0]
         if fid in NAMES:
             require(accepts(fid, n), "FUNCTION_ARGUMENT_INVALID")
-        if "parameters" in f:
+        elif "parameters" in f:
             require(sum("default" not in p for p in f["parameters"]) <= n <= len(f["parameters"]))
         refs[fid] = f
     require(pins.keys() <= refs.keys(), "FUNCTION_NOT_FOUND")

@@ -420,8 +420,14 @@ class WorkerPool:
         started = time.time()
         try:
             try:
+                if resolved.provider_type == "builtin" and (
+                    method_id.startswith("core.file_") or method_id in ("core.python_eval", "core.python_exec", "core.shell_exec")
+                ):
+                    ctx.work_scope = self.backend.db.workdirs.dispatch(job, worker_id)
                 raw = await asyncio.wait_for(_call(), timeout=timeout)
             finally:
+                if ctx.work_scope:
+                    ctx.work_scope.release()
                 if ctx.stream:
                     writer.closed = True
                 handles.close()

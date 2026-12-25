@@ -126,7 +126,7 @@ class BuiltinExecutionBackend(ExecutionBackend):
         self.settings = settings
         self.registry = registry
         from app.streams import StreamService
-        self.streams = StreamService(db, self._expire_stream_tx)
+        self.streams = StreamService(db, self._expire_stream_tx, settings.stream_limits)
         self.flow = FlowEngine(
             max_loop_iterations=settings.max_loop_iterations,
             max_subflow_depth=settings.max_subflow_depth,
@@ -493,6 +493,9 @@ class BuiltinExecutionBackend(ExecutionBackend):
     def _seal_run_tx(self, conn, run_id, state, now):
         """Close outstanding work and save the terminal snapshot in the same transaction."""
         terminal = state["terminal"]
+        if terminal.get("status") in ("success","failed","cancelled"):
+            from app.core.workdirs import after_commit
+            after_commit(conn,run_id)
         error = terminal.get("error") or {}
         status = "timeout" if error.get("code") == RUN_TIMEOUT else "cancelled"
         if error.get("code") == "STREAM_INTERRUPTED":

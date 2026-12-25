@@ -226,7 +226,7 @@ def create_test_run(engine, task_id, version, input_data, allow_side_effects, *,
     errors = validate_task_publish(
         raw, resolve_method=engine.registry.resolve_for_new_run,
         get_task_version=task_service._version_row_for_validation,
-        max_subflow_depth=engine.settings.max_subflow_depth,
+        stream_limits=engine.settings.stream_limits, max_subflow_depth=engine.settings.max_subflow_depth,
     )
     if errors:
         raise EngineError(TASK_VALIDATION_ERROR, "Task publish validation failed", details=errors)
@@ -302,14 +302,26 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
                           "Method is side-effecting; set allow_side_effects=true",
                           details={"node_ids": [node_id]})
 
-    inputs = body.get("inputs") if body.get("inputs") is not None else cfg.get("inputs") or {}
-    if not isinstance(inputs, dict):
-        inputs = {}
     from app.execution.resolve import resolve_method_inputs
+    from app.task_engine.expressions import resolve_value, validate_value_refs
+
+    context = body.get("context", {})
+    inputs = body.get("inputs", cfg.get("inputs", {}))
+    roots = ("input", "nodes", "loop", "subflow", "parallel")
+    if not isinstance(context, dict) or any(
+        key not in roots or not isinstance(value, dict) for key, value in context.items()
+    ):
+        raise EngineError(INVALID_REQUEST, "Invalid node test context")
+    if not isinstance(inputs, dict):
+        raise EngineError(INVALID_REQUEST, "Node test inputs must be an object")
+    errors = validate_value_refs(inputs)
+    if errors:
+        raise EngineError(INVALID_REQUEST, errors[0][2], details=[{"field": errors[0][0]}])
     try:
+        selected = resolve_value(inputs, {key: context.get(key, {}) for key in roots})
         resolved_input, redaction, secret_refs = resolve_method_inputs(
-            inputs, engine.secret_service, engine.artifact_service)
-    except MethodBusinessError as exc:
+            selected, engine.secret_service, engine.artifact_service)
+    except (EngineError, MethodBusinessError) as exc:
         return {"status": "failed", "output": None,
                 "error": {"code": exc.code, "message": exc.message, "failure_class": "business_error"},
                 "duration_ms": 0, "logs": []}
@@ -343,7 +355,9 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
             level, message = "error", TRUNCATED_MARKER
         logs.append({"level": level, "message": message})
 
+    import uuid
     ctx = MethodContext(
+        node_test_request_id=uuid.uuid4().hex,
         run_id="", node_id=node_id, execution_id=f"nodetest:{node_id}", timeout=timeout,
         asset_settings=engine.settings,
         stage_artifact=None,
@@ -370,6 +384,8 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
 
     started = _time.monotonic()
     expired = False
+    manager = engine.db.workdirs
+    ctx.work_scope = manager.issue(("_node_tests",ctx.node_test_request_id))
     try:
         with engine.backend.node_test_slot():
             outcome = asyncio.run(asyncio.wait_for(execute(), timeout))
@@ -401,6 +417,9 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
         result = {"status": "failed", "output": None,
                   "error": {"code": "SCRIPT_FAILED", "message": f"{type(exc).__name__}: {exc}",
                             "failure_class": "execution_error"}}
+    finally:
+        manager.retire(ctx.work_scope.key)
+        ctx.work_scope.release()
     duration_ms = int((_time.monotonic() - started) * 1000)
     try:
         with engine.db.transaction() as conn:

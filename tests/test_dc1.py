@@ -55,7 +55,7 @@ def test_function_plugin(client):
         version="1.0.0",
         entrypoint="functions:normalize",
         parameters=[dict(name="value", schema={"type": "string"})],
-        return_schema={"type": "string"},
+        errors=[], examples=[dict(args=["ok"], result="ok")], return_schema={"type": "string"},
     )
     manifest = dict(
         manifest_version=2,

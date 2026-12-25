@@ -77,7 +77,7 @@ class TaskService:
         return findings
 
     def _validate_with_refs(self, raw: Any, require_exist: bool) -> None:
-        errors = validate_task_draft(raw)
+        errors = validate_task_draft(raw, self.settings.stream_limits)
         if errors:
             raise _validation_error(errors)
         ref_errors = self._reference_findings(raw, require_exist)
@@ -320,16 +320,16 @@ class TaskService:
             raise EngineError(TASK_VALIDATION_ERROR, f"Unknown validation mode '{mode}'",
                               details=[{"field": "mode", "code": "INVALID_MODE"}])
         if mode == "draft":
-            errors = validate_task_draft(raw)
+            errors = validate_task_draft(raw, self.settings.stream_limits)
         else:
             if not isinstance(raw, dict):
-                errors = validate_task_draft(raw)
+                errors = validate_task_draft(raw, self.settings.stream_limits)
             else:
                 errors = validate_task_publish(
                     raw,
                     resolve_method=self.registry.resolve_for_new_run,
                     get_task_version=lambda tid, ver: self._version_row_for_validation(tid, ver),
-                    max_subflow_depth=self.settings.max_subflow_depth,
+                    stream_limits=self.settings.stream_limits, max_subflow_depth=self.settings.max_subflow_depth,
                 )
         if not errors:
             from app.http_modes import validate_literals
@@ -362,7 +362,7 @@ class TaskService:
                 raw,
                 resolve_method=self.registry.resolve_for_new_run,
                 get_task_version=self._version_row_for_validation,
-                max_subflow_depth=self.settings.max_subflow_depth,
+                stream_limits=self.settings.stream_limits, max_subflow_depth=self.settings.max_subflow_depth,
             )
             if errors:
                 raise _validation_error(errors, "Task publish validation failed")

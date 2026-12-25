@@ -56,7 +56,7 @@ def require(ok, message, code="RESPONSE_VALUE_INVALID"):
         raise EngineError(code, message)
 
 
-def check_config(cfg, default=False):
+def check_config(cfg, default=False, stream_limits=None):
     mode = cfg.get("body_mode", "json")
     if mode in ("stream", "sse"):
         from app.streams import options
@@ -67,7 +67,8 @@ def check_config(cfg, default=False):
             and cfg.get("status_code", 200) == 200,
             "Invalid live configuration",
         )
-        options(mode, cfg.get("stream_options", {}))
+        from app.core.config import STREAM_DEFAULTS
+        options(mode, cfg.get("stream_options", {}), stream_limits or STREAM_DEFAULTS)
         return
     require(isinstance(mode, str) and mode in TYPES, "Unsupported body_mode")
     require(not default or mode != "artifact", "Artifact needs a Run")
@@ -125,7 +126,7 @@ def destination(value, settings):
 
 
 def prepare(cfg, settings, conn=None, run_id=None):
-    check_config(cfg)
+    check_config(cfg, stream_limits=settings.stream_limits)
     mode = cfg.get("body_mode", "json")
     status = cfg.get("status_code", {"redirect": 303, "empty": 204}.get(mode, 200))
     require(type(status) is int and 100 <= status <= 599, "Invalid HTTP status")

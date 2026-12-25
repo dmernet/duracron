@@ -193,7 +193,11 @@ def test_script_cap_and_environment(settings, monkeypatch):
     from app.methods.builtin.core_methods import PythonExecMethod, ShellExecMethod
     settings.script_output_max_bytes = 8
     monkeypatch.setenv("DURACRON_PRIVATE_SENTINEL", "private")
-    ctx = MethodContext(run_id="test", node_id="node", execution_id="exec")
+    from app.core.workdirs import Workdirs
+    settings.ensure_dirs()
+    rid = "run_" + "b"*32
+    ctx = MethodContext(run_id=rid, node_id="node", execution_id="exec",
+                        work_scope=Workdirs(settings,None).issue((rid,)))
     result = asyncio.run(PythonExecMethod(settings).execute(ctx, {
         "code": "import os,sys\nassert 'DURACRON_PRIVATE_SENTINEL' not in os.environ\n"
                 "print('12345678')\nsys.stderr.write('12345678')"}))

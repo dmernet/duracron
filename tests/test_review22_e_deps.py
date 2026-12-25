@@ -274,6 +274,7 @@ def _function_plugin_zip(version: str = "1.0.0") -> bytes:
             "version": version,
             "entrypoint": "functions:normalize",
             "parameters": [{"name": "value", "schema": {"type": "string"}}],
+            "errors": [], "examples": [{"args": ["ok"], "result": "ok"}],
             "return_schema": {"type": "string"},
         }],
     }
