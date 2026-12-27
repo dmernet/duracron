@@ -2,17 +2,19 @@
 
 Use a disposable instance bound to 127.0.0.1 with one worker and separate Engine and Business SQLite files. The example Routes are anonymous. Keep them off public networks. Run commands from the repository root with Bash, curl and jq. For database paths and startup options see [deployment](deployment.md).
 
-## Upgrade and start
+## Build and start
 
-Stop workers and back up both databases, plugin files and artifacts together before upgrading. Use the same Engine URL for Alembic and the server. Revisions 0003 through 0005 add response metadata, stream storage and import plans. Existing response rows default to JSON. Restore the coordinated backup for rollback after writing new data. Downgrade can refuse non-JSON rows.
+Stop the old container and back up both databases, plugin files and artifacts together before upgrading. Revisions 0003 through 0005 add response metadata, stream storage and import plans. Existing response rows default to JSON. Restore the coordinated backup for rollback after writing new data. Downgrade can refuse non-JSON rows.
 
 ```bash
-python -m pip install -r requirements.txt
-python -m alembic upgrade head
-python -m alembic current
-export ENGINE_PUBLIC_BASE_URL=http://127.0.0.1:8000
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+docker build -t duracron .
+docker run -d --name duracron-response-kit \
+  -p 127.0.0.1:8000:8000 \
+  -e ENGINE_PUBLIC_BASE_URL=http://127.0.0.1:8000 \
+  duracron
 ```
+
+The container entrypoint applies migrations before starting the single worker. Remove it with `docker rm -f duracron-response-kit` when finished.
 
 In a second shell set ENGINE_ADMIN_TOKEN to the same value if configured. Use the management token only for management requests.
 

@@ -14,7 +14,7 @@ A plugin is a **ZIP package** of trusted Python code uploaded to the engine and 
 
 Implementation: `app/plugins/{manifest,loader,manager}.py`, `app/methods/base.py`, `app/execution/builtin/worker.py`.
 
-> core security boundary: plugins run in-process as trusted code with **no sandbox**. `pip install` is **never executed at runtime**; packages declared in a plugin's `requirements.txt` must be preinstalled in the engine environment. Upload performs only static checks (path traversal, symlinks, zip bombs, duplicate entries, etc.) and manifest validation; plugin code is not executed until `enable` (or engine startup for already enabled plugins).
+> core security boundary: plugins run in-process as trusted code with **no sandbox**. Packages are **never installed at runtime**; packages declared in a plugin's `requirements.txt` must already be present in the Docker image. Upload performs only static checks (path traversal, symlinks, zip bombs, duplicate entries, etc.) and manifest validation; plugin code is not executed until `enable` (or engine startup for already enabled plugins).
 
 ## 1. ZIP Package Layout
 
@@ -31,6 +31,7 @@ inventory_plugin/               <- upload this directory as a ZIP; either this f
     ├── __init__.py
     ├── _store.py               <- internal helper module (may exist without being a method entrypoint)
     ├── query_inventory.py      <- method entrypoint module methods.query_inventory:execute
+    ├── list_inventory.py       <- method entrypoint module methods.list_inventory:execute
     └── update_inventory.py
 ```
 
@@ -224,7 +225,7 @@ If `manifest.entrypoint` uses `"module:attr"` (e.g. `"registration:register"`), 
 
 - Each non-empty, non-`#` comment line contributes its leading package name (`^[A-Za-z0-9][A-Za-z0-9_.-]*`); option lines starting with `-` are ignored.
 - Before enable/startup load, each package is checked with `importlib.metadata.distribution(name)`; missing packages fail loading with `PLUGIN_LOAD_FAILED`, and `details[0].missing_requirements` lists the missing lines.
-- The engine **never** runs `pip install`. Preinstall third-party dependencies when building the engine image (see `docs/deployment.md`), or rely on the standard library and engine dependencies.
+- The engine **never** installs packages at runtime. Third-party dependencies must be included when building the Docker image (see `docs/deployment.md`), or rely on the standard library and engine dependencies.
 
 ## 6. Lifecycle and State Machine
 
@@ -264,20 +265,26 @@ Notes:
 | Method | side_effect | idempotency | retry_policy | Notes |
 | --- | --- | --- | --- | --- |
 | `inventory.query@1.0.0` | `false` | `none` | `max_attempts=1` | Query stock by SKU; unknown SKU raises `MethodBusinessError("INVENTORY_SKU_NOT_FOUND", ...)` |
+| `inventory.list@1.0.0` | `false` | `none` | `max_attempts=1` | Return every SKU with `quantity` and `available`, plus `total`, `available_count`, `out_of_stock_count`, `low_stock_count`, and `threshold`. Optional inputs `low_stock_only` and `threshold` (default 5) narrow the list to items with `quantity <= threshold` |
 | `inventory.update@1.0.0` | `true` | `client_key` | `max_attempts=2, delay_seconds=1` | Adjusts stock; caches applied results by `context.idempotency_key` (`APPLIED` cache) so one idempotency key applies only once; insufficient stock raises business error `INVENTORY_INSUFFICIENT_STOCK` |
 
-The example uses an in-process dict to simulate stock (`methods/_store.py`), for demonstration only. Packaging and upload:
+The example uses an in-process dict to simulate stock (`methods/_store.py`), for demonstration only. For manual testing, download the ready-to-upload ZIP from the debug console **Examples** page, or from the management API:
 
 ```bash
-# Package from examples/plugins (ZIP top level is inventory_plugin/)
-cd examples/plugins && zip -r ../../inventory_plugin.zip inventory_plugin
-
+curl -s -o inventory_plugin.zip -H "Authorization: Bearer ${ENGINE_ADMIN_TOKEN:-}" \
+  http://127.0.0.1:8000/api/v1/examples/plugins/inventory/download
 curl -s -X POST http://127.0.0.1:8000/plugins/upload -F 'file=@inventory_plugin.zip'
 curl -s -X POST http://127.0.0.1:8000/plugins/inventory/versions/1.0.0/enable
 curl -s http://127.0.0.1:8000/plugins/inventory/versions/1.0.0
 ```
 
-The matching example Webhook Task is `examples/tasks/plugin/inventory_webhook.json`, with route `examples/routes/inventory_orders_webhook.json` (`scripts/seed_examples.py` uploads, enables, imports, and publishes everything automatically).
+Alternatively package the directory locally:
+
+```bash
+cd examples/plugins && zip -r ../../inventory_plugin.zip inventory_plugin
+```
+
+The matching example Tasks are `examples/tasks/plugin/inventory_webhook.json` (with route `examples/routes/inventory_orders_webhook.json`), `examples/tasks/plugin/inventory_restock.json`, and `examples/tasks/plugin/inventory_low_stock_report.json` (`scripts/seed_examples.py` uploads, enables, imports, and publishes everything automatically).
 
 ## 9. Developer Checklist
 

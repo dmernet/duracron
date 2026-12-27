@@ -87,8 +87,8 @@ def _purge_modules(module_name: str) -> None:
 def check_requirements(install_dir: str) -> None:
     """Verify requirements.txt packages are installed in the Engine environment.
 
-    DuraCron never runs pip at runtime; dependencies must be pre-installed in
-    the Docker image / controlled deployment environment.
+    DuraCron never installs packages at runtime; dependencies must already be
+    present in the Docker image.
     """
     req_file = Path(install_dir) / "requirements.txt"
     if not req_file.is_file():

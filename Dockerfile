@@ -11,6 +11,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENGINE_PORT=8000 \
     ENGINE_DATA_DIR=/app/data \
     ENGINE_PLUGIN_DIR=/app/plugins \
+    ENGINE_DEBUGGER_HOST=0.0.0.0 \
+    ENGINE_DEBUGGER_PORT=8080 \
     ENGINE_LOG_LEVEL=INFO
 
 WORKDIR /app
@@ -27,6 +29,7 @@ COPY alembic.ini ./
 COPY scripts ./scripts
 COPY examples ./examples
 COPY docs ./docs
+COPY tools/debugger ./tools/debugger
 COPY README.md ./
 
 # Non-root runtime user; /app/data (SQLite DBs) and /app/plugins (plugin ZIP installs) are volumes.
@@ -38,7 +41,7 @@ RUN groupadd --system duracron \
 
 USER duracron
 
-EXPOSE 8000
+EXPOSE 8000 8080
 VOLUME ["/app/data", "/app/plugins"]
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

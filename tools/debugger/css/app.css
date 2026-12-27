@@ -828,3 +828,5 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; colo
 .method-results button:is(:hover,:focus-visible) { border-color:var(--accent); background:var(--panel-3); }
 .method-results span:not(.chip) { display:block; margin-top:5px; color:var(--muted); font-size:12px; }
 #builderContext { color:var(--accent-2); overflow-wrap:anywhere; }
+.examples-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; }
+.examples-grid > .card { margin:0; }

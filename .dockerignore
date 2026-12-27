@@ -2,10 +2,15 @@
 .gitignore
 .dockerignore
 .pytest_cache
+.ruff_cache
+.mypy_cache
 .tmp
 .workbuddy
+.agents
 .venv
 venv
+.DS_Store
+**/.DS_Store
 __pycache__
 **/__pycache__
 *.pyc
@@ -18,7 +23,9 @@ plugins
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
 *.sqlite
+*.sqlite3
 *.log
 .env
 .env.*

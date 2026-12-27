@@ -1,0 +1,91 @@
+{
+  "task_id": "inventory_low_stock_report",
+  "name": "Inventory low-stock report (loop over plugin output)",
+  "version": "1.0.0",
+  "description": "Lists low-stock SKUs through inventory.list, loops over the returned items, and returns a shaped report.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "threshold": { "type": "integer", "minimum": 0, "maximum": 100000 }
+    }
+  },
+  "output_schema": { "type": "object" },
+  "entry_node_id": "start",
+  "trigger_types": ["api"],
+  "settings": { "timeout": 60 },
+  "metadata": { "example": true, "category": "plugin", "requires_plugin": "inventory@1.0.0" },
+  "nodes": [
+    { "node_id": "start", "node_type": "start", "config": {} },
+    {
+      "node_id": "list_inventory",
+      "node_type": "method",
+      "name": "List low-stock items",
+      "config": {
+        "method_id": "inventory.list",
+        "method_version": "1.0.0",
+        "inputs": { "low_stock_only": true, "threshold": 5 }
+      }
+    },
+    {
+      "node_id": "each_item",
+      "node_type": "loop",
+      "name": "Shape each low-stock item",
+      "config": {
+        "mode": "for_each",
+        "collection": { "$ref": "nodes.list_inventory.output.items" },
+        "item_variable": "item",
+        "index_variable": "index",
+        "max_iterations": 50
+      }
+    },
+    {
+      "node_id": "shape_item",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": {
+            "sku": { "$ref": "loop.item.sku" },
+            "quantity": { "$ref": "loop.item.quantity" },
+            "position": { "$ref": "loop.index" }
+          },
+          "mapping": { "sku": "sku", "quantity": "quantity", "rank": "position" }
+        }
+      }
+    },
+    {
+      "node_id": "summarize",
+      "node_type": "method",
+      "name": "Build report",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": {
+            "source": { "$ref": "nodes.list_inventory.output" },
+            "shaped": { "$ref": "nodes.each_item.output.items" }
+          },
+          "mapping": {
+            "total": "source.total",
+            "low_stock_count": "source.low_stock_count",
+            "items": "shaped"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": { "output_mapping": { "report": { "$ref": "nodes.summarize.output" } } }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "list_inventory" },
+    { "source": "list_inventory", "target": "each_item" },
+    { "source": "each_item", "source_port": "body", "target": "shape_item", "target_port": "in" },
+    { "source": "shape_item", "source_port": "out", "target": "each_item", "target_port": "body_return" },
+    { "source": "each_item", "source_port": "done", "target": "summarize", "target_port": "in" },
+    { "source": "summarize", "source_port": "out", "target": "end", "target_port": "in" }
+  ]
+}

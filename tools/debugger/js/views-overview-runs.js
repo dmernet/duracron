@@ -21,35 +21,31 @@ function bindAutoRefreshSelect(root) {
 }
 
 function onboardingHtml() {
-  const bashCmd = "ENGINE_CORS_ORIGINS='*' python -m uvicorn app.main:app --host 127.0.0.1 --port 8000";
-  const psCmd = "$env:ENGINE_CORS_ORIGINS='*'; python -m uvicorn app.main:app --host 127.0.0.1 --port 8000";
-  const dockerCmd = "docker run -d --name duracron -p 8000:8000 -e ENGINE_CORS_ORIGINS='*' -e ENGINE_SEED_EXAMPLES=true -v duracron_data:/app/data -v duracron_plugins:/app/plugins duracron";
+  const dockerCmd = "docker run -d --name duracron -p 8000:8000 -p 8080:8080 -e ENGINE_ADMIN_TOKEN=change-me -e ENGINE_SEED_EXAMPLES=true -v duracron_data:/app/data -v duracron_plugins:/app/plugins duracron";
   return `
   <div class="card onboard">
-    <h2>Connect to a local DuraCron instance</h2>
-    <p>This is a pure static test and debug console: it has no backend of its own, requires no login, and all data is fetched directly from the browser by calling DuraCron's HTTP API  services. Start DuraCron and allow cross-origin requests first, then enter the address at the top and click Test Connection.</p>
+    <h2>Connect to DuraCron</h2>
+    <p>This browser console requires no login and all data is fetched by calling DuraCron's HTTP API. The Docker image bundles and serves this console on port 8080 through a same-origin API proxy, so no CORS setup is needed. Publish port 8080 only for local debugging; keep it unpublished in production.</p>
     <div class="steps">
       <div class="step">
         <div class="step-num">1</div>
-        <h4>Start DuraCron and enable CORS</h4>
-        <p>DuraCron does not return CORS  headers by default. When a static page is opened from <code>file://</code> , its origin is <code>null</code>; set <code>ENGINE_CORS_ORIGINS='*'</code> (or <code>null</code>) and restart.</p>
+        <h4>Start DuraCron (publish port 8080 for this console)</h4>
+        <p>The bundled console is available at <code>http://localhost:8080/</code> when port 8080 is published. Standalone pages opened from <code>file://</code> have origin <code>null</code> and need <code>ENGINE_CORS_ORIGINS='null'</code> (or <code>*</code>) on the engine.</p>
       </div>
       <div class="step">
         <div class="step-num">2</div>
         <h4>Enter the instance URL and Token</h4>
-        <p>e.g. <code>http://localhost:8000</code>. If DuraCron has <code>ENGINE_ADMIN_TOKEN</code> configured, enter the same Token; locally it is not set by default and can be left blank.</p>
+        <p>The bundled console defaults to its own origin (<code>http://localhost:8080</code>). Standalone mode uses <code>http://localhost:8000</code>. If DuraCron has <code>ENGINE_ADMIN_TOKEN</code> configured, enter the same Token; locally it is not set by default and can be left blank.</p>
       </div>
       <div class="step">
         <div class="step-num">3</div>
         <h4>Test connection and start debugging</h4>
-        <p>Once connected, it shows health status, the execution queue, event logs, and consoles for Tasks, Methods, Plugins, Routes, Schedules, Webhooks, API and the Database.</p>
+        <p>Once connected, it shows health status, the execution queue, event logs, and consoles for Tasks, Methods, Plugins, Examples, Routes, Schedules, Webhooks, API and the Database.</p>
       </div>
     </div>
-    <div class="section-title">Common startup options (CORS enabled)</div>
-    <div class="cmd">${esc(bashCmd)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(bashCmd)}" type="button">Copy</button></div>
-    <div class="cmd">${esc(psCmd)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(psCmd)}" type="button">Copy</button></div>
+    <div class="section-title">Bundled console startup example (local debugging)</div>
     <div class="cmd">${esc(dockerCmd)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(dockerCmd)}" type="button">Copy</button></div>
-    <div class="small muted mt-12">Stricter option:<code>ENGINE_CORS_ORIGINS='null,http://localhost:5173'</code>; only allow the origins you need. Restart DuraCron and refresh this page.</div>
+    <div class="small muted mt-12">Standalone file:// mode:<code>ENGINE_CORS_ORIGINS='null'</code> (or explicit origins); only allow the origins you need. Production: omit <code>-p 8080:8080</code> or set <code>ENGINE_DEBUGGER_ENABLED=false</code>.</div>
     <div class="row mt-16">
       <button class="btn primary lg" data-onboard-connect type="button">${icon('refresh', 15)} Test Connection</button>
       <span class="small muted">or press Enter  in the top input to test the connection</span>

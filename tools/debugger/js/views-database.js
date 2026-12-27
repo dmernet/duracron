@@ -69,8 +69,7 @@ function downloadCsv(filename, text) {
 }
 
 function dbDisabledHtml() {
-  const bash = "ENGINE_DEBUG_DB_API=true ENGINE_CORS_ORIGINS='null' python -m uvicorn app.main:app --host 127.0.0.1 --port 8000";
-  const docker = "-e ENGINE_DEBUG_DB_API=true -e ENGINE_CORS_ORIGINS='null'";
+  const docker = "docker run -d --name duracron -p 8000:8000 -e ENGINE_DEBUG_DB_API=true -e ENGINE_CORS_ORIGINS='null' -e ENGINE_SEED_EXAMPLES=true -v duracron_data:/app/data -v duracron_plugins:/app/plugins duracron";
   return `<div class="card db-disabled">
     <div class="empty-state" style="padding:6px 0 18px">
       <div class="empty-ico">${icon('database', 20)}</div>
@@ -78,8 +77,7 @@ function dbDisabledHtml() {
       <p>For security, the database viewer API is disabled by default; start DuraCron with <code>ENGINE_DEBUG_DB_API=true</code> to enable it. It is still protected by Token authentication.</p>
     </div>
     <div class="section-title">How to enable (restart DuraCron, then click Retest below)</div>
-    <div class="cmd">${esc(bash)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(bash)}" type="button">Copy</button></div>
-    <div class="cmd">Docker Add to Docker run arguments: ${esc(docker)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(docker)}" type="button">Copy</button></div>
+    <div class="cmd">${esc(docker)}<button class="btn ghost sm copy-btn" data-copy-text="${esc(docker)}" type="button">Copy</button></div>
     <div class="hint-box mt-12">
       Enable <code>ENGINE_DEBUG_DB_WRITE=true</code> as well for business editing. Browse DuraCron database <code>engine.db</code> and the business database <code>business.db</code>. The SQL console accepts a single <code>SELECT / WITH / EXPLAIN</code>, at most 500  rows. SQL console writes, PRAGMA, ATTACH etc. are rejected by SQLite read-only mode and authorizer allowlist.
     </div>

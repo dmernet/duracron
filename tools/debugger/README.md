@@ -1,43 +1,49 @@
-# DuraCron Debug Console (Pure Static HTML)
+# DuraCron Debug Console
 
-`tools/debugger/` is a **fully static, backend-free, login-free, build-free** browser debugging tool for connecting to a locally running DuraCron instance (for example `http://localhost:8000`) to test APIs, watch the execution queue and logs, and operate each module.
+`tools/debugger/` is a **static, login-free, build-free** browser debugging tool for connecting to a DuraCron instance to test APIs, watch the execution queue and logs, download bundled example plugins/Tasks, and operate each module.
 
-It is **not part of DuraCron** and is not bundled into the Docker image. It does not need any HTTP server: double-click `index.html` in Chrome, Edge, or Firefox. All data is fetched directly from DuraCron's public management API and webhook endpoints via browser `fetch`. Local preferences include connection profiles, clean tab descriptors and layout. Plaintext token and Task recovery storage require separate consent.
+The files are bundled into the Docker image and served by the container entrypoint on port **8080** through a same-origin proxy to the engine (`scripts/debugger_server.py`). That mode needs no CORS configuration: open `http://localhost:8080/`, click Test Connection, and the page uses its own origin as the API base URL. The same files can also be opened directly from `file://` (standalone mode), in which case they call the engine API cross-origin and require `ENGINE_CORS_ORIGINS`. All data is fetched directly from DuraCron's public management API and webhook endpoints via browser `fetch`. Local preferences include connection profiles, clean tab descriptors and layout. Plaintext token and Task recovery storage require separate consent.
 
 ## Quick Start
 
-### 1. Start DuraCron with CORS Enabled
+### 1. Start DuraCron
 
-DuraCron does not send CORS headers by default; a static page opened from `file://` has origin `null`, so enable CORS and restart:
-
-```bash
-# Linux / macOS / Git Bash
-ENGINE_CORS_ORIGINS='*' python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
-
-```powershell
-# Windows PowerShell
-$env:ENGINE_CORS_ORIGINS='*'; python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-```
+DuraCron is delivered and run only as a Docker image. Publish port `8080` **only for local debugging**; in production omit it (or set `ENGINE_DEBUGGER_ENABLED=false`), because port `8080` proxies the same API as port `8000` and the UI itself has no login.
 
 ```bash
-# Docker (add to the normal docker run arguments)
+docker build -t duracron .
+docker run -d --name duracron -p 8000:8000 -p 8080:8080 \
+  -e ENGINE_ADMIN_TOKEN=change-me \
+  -e ENGINE_SEED_EXAMPLES=true \
+  -v duracron_data:/app/data -v duracron_plugins:/app/plugins \
+  duracron
+```
+
+- Open `http://localhost:8080/`. The console automatically uses its page origin as the instance URL; the API proxy forwards `/api/v1`, management routes, `/docs`, and `/webhooks` to the engine on port `8000`.
+- Production without port `8080`: the console files remain inside the image but are unreachable from outside the container. Set `ENGINE_DEBUGGER_ENABLED=false` to avoid starting the listener entirely.
+- To use the Database page (SQLite inspection), also set `ENGINE_DEBUG_DB_API=true` (disabled by default; restart required). Add `ENGINE_DEBUG_DB_WRITE=true` only on a trusted development instance to edit `business.db` tables.
+- Custom console port: set `ENGINE_DEBUGGER_PORT` (default `8080`) and publish the matching port.
+
+### 2. Standalone Mode (file://)
+
+If you prefer opening `tools/debugger/index.html` directly without the container console, start the engine with CORS enabled first:
+
+```bash
 docker run -d --name duracron -p 8000:8000 \
+  -e ENGINE_ADMIN_TOKEN=change-me \
   -e ENGINE_CORS_ORIGINS='null' \
   -e ENGINE_SEED_EXAMPLES=true \
   -v duracron_data:/app/data -v duracron_plugins:/app/plugins \
   duracron
 ```
 
-- Stricter option: allow only the static page origin: `ENGINE_CORS_ORIGINS='null'`, or e.g. `ENGINE_CORS_ORIGINS='null,http://localhost:5173'`.
-- `*` allows any web page to read API responses, **for local debugging only**; also configure `ENGINE_ADMIN_TOKEN`.
+- `null` allows only pages opened from `file://`; `*` allows any web page to read API responses (**local debugging only**; configure `ENGINE_ADMIN_TOKEN`).
 - Restart DuraCron after changing environment variables, then refresh this page and click Test Connection again.
-- To use the Database page (read-only SQLite inspection), also set `ENGINE_DEBUG_DB_API=true` (disabled by default; restart required).
 
-### 2. Open the Console and Connect
+### 3. Open the Console and Connect
 
-1. Double-click `tools/debugger/index.html`.
-2. Enter the instance URL, e.g. `http://localhost:8000` (`http://` is added automatically if omitted).
+1. Open `http://localhost:8080/` (bundled console) or double-click `tools/debugger/index.html` (standalone).
+2. Confirm or enter the instance URL: `http://localhost:8080` for the bundled console (default) or `http://localhost:8000` for standalone mode (`http://` is added automatically if omitted).
 3. If DuraCron uses `ENGINE_ADMIN_TOKEN`, enter the same value in Admin Token; leave blank otherwise.
 4. Click Test Connection (or press Enter). A green "Connected" pill appears and the Overview shows `/healthz`, `/readyz`, and version information.
 
@@ -51,10 +57,7 @@ The Database page uses optional DuraCron debug endpoints and is **read-only by d
 Enable it at DuraCron startup:
 
 ```bash
-# Local: CORS + read-only database API
-ENGINE_CORS_ORIGINS='null' ENGINE_DEBUG_DB_API=true python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-
-# Docker: append to the normal arguments
+# Append to the normal docker run arguments
 -e ENGINE_CORS_ORIGINS='null' -e ENGINE_DEBUG_DB_API=true
 ```
 
@@ -88,6 +91,7 @@ Usage tips:
 | **Task Builder** | Nested block editor that compiles to nodes and edges: Task info (task_id, name, version, timeout, description, trigger types), input fields (`input_schema`), and a block tree of **Method** / **Response** steps plus **If**, **Case**, **Loop**, **Parallel** and **Subflow** blocks with nested slots (Then / Else / per-case bodies / Default / loop body / branch bodies / On error). Every block is collapsible (chevron in the header, one-line summary while collapsed, plus **Collapse all** / **Expand all**) and the collapsed state survives re-renders. Inputs are edited visually: `$ref` fields use a reference picker (grouped Task input / Loop scope / Run / Step outputs with `$ref` chips and type hints) and a breadcrumb path preview; method object/array/`any` inputs, If conditions (with operator select), Response JSON bodies, Case/Loop JSON expressions and Subflow mappings use a recursive JSON + `$ref` tree editor (add/remove properties and items, inline `$ref` toggle/picker) with an **Edit as JSON** raw fallback for every field. `edges` are generated automatically, including `true`/`false`, case ids + `default`, loop `body`/`body_return`/`done`, parallel branch ids + generated `parallel.join`, and subflow `error`; empty branches fall through to the next block. Live JSON preview and SVG graph; local checks mirror engine publish rules (empty loop body/branch, loop/parallel as last block in a loop body or branch); templates for log, data passing, webhook, HTTP request, If+Case, Loop, Parallel and Subflow; Validate Draft/Publish, Save Draft, Save & Publish, Open in JSON editor, Copy and Download. |
 | **Methods** | List with filters (`method_id`, `provider_type`, `status`, `plugin_id`); detail drawer with provider, side effects, idempotency, timeout, input/output schemas, default retry policy, raw JSON |
 | **Plugins** | Drag/drop or choose ZIP upload (`multipart/form-data` field `file`); status filter and paging; enable / disable / uninstall / delete; detail drawer with status, last error, install/cold paths, declared methods and schemas; lifecycle errors (e.g. 409 `PLUGIN_DEPENDENCY_ACTIVE_RUN` / `PLUGIN_DEPENDENCY_TASK_REF`, 422) shown with full details |
+| **Examples** | Bundled example catalog (`GET /api/v1/examples`): plugin cards with method chips and a **Download ZIP** button (`GET /api/v1/examples/plugins/{plugin_id}/download`) for manual upload on the Plugins page; example Task table with `task_id@version`, triggers, required plugin and description, plus **Create draft**, **Copy JSON**, and **Download JSON** actions (Create draft posts the definition and opens it in the Task editor) |
 | **Routes** | List and filter (`task_id`, `enabled`); create/edit (name, path, HTTP method, Task version binding, enabled, `config` JSON with `input_mapping`); the binding dropdown lists only online versions (`published` first, then `draft`) and hides deprecated (offline) versions; when editing a route whose current binding is itself deprecated it stays visible and selected as "Current binding (deprecated)" with a hint; enable/disable/delete/copy full webhook URL; Test jumps to Webhook Debugging with the route preselected; **Simulate** opens a request-mapping/schema simulation dialog (`POST /routes/{route_id}/test`, no Run created) |
 | **Schedules** | Live list of cron/timezone/task/status/next and last fire times/policies; create/edit (cron presets, cron next-fire preview via `POST /api/v1/cron/preview`, timezone suggestions, Task version with the same online-only dropdown as Routes, input JSON, policies, enabled); enable/disable/delete; **Run now** (`POST /api/v1/schedules/{schedule_id}/run`), **Events** (`GET /api/v1/schedules/{schedule_id}/events`), **Runs** jump, and global scheduler **Pause All / Resume All** (`POST /api/v1/schedules/pause-all` / `resume-all`) with current scheduler state |
 | **Secrets** | List metadata (`name`, `description`, `revision`, timestamps); **New Secret** and **Edit** dialogs (`POST /api/v1/secrets`, `PUT /api/v1/secrets/{name}`; values are write-only password inputs, description optional); Delete with `SECRET_IN_USE` error details |
@@ -113,7 +117,7 @@ Usage tips:
 
 | Symptom | Fix |
 | --- | --- |
-| Test Connection reports a network error or CORS blocked | Verify DuraCron is running and the URL is correct; ensure `ENGINE_CORS_ORIGINS` is set and DuraCron restarted. Static pages have origin `null`, so include `null` or `*`. Allow Local Network Access if the browser prompts |
+| Test Connection reports a network error or CORS blocked | For the bundled console, open `http://localhost:8080/` with port `8080` published and keep the default instance URL (same-origin proxy, no CORS needed). For standalone `file://` mode, verify the engine URL and enable `ENGINE_CORS_ORIGINS` (`null` or `*`), then restart DuraCron. Allow Local Network Access if the browser prompts |
 | 401 `UNAUTHORIZED` | Admin Token at the top does not match `ENGINE_ADMIN_TOKEN` or is empty; Webhook endpoints do not need a token |
 | Webhook returns 409 `METHOD_DISABLED` | The plugin used by the bound task is not enabled/loaded. Enable it on the Plugins page; if seeded via an external script after the server started, restart DuraCron or use `ENGINE_SEED_EXAMPLES=true` in the container |
 | Plugin upload returns 422 | Expand error details: ZIP validation (`PLUGIN_INVALID_ZIP`), manifest validation (`PLUGIN_MANIFEST_INVALID`), or load/dependency failure when enabling (`PLUGIN_LOAD_FAILED`) |
@@ -124,7 +128,8 @@ Usage tips:
 
 ## Known Limitations
 
-- Relies on DuraCron CORS support; without CORS the browser cannot read responses (no `no-cors` fallback).
+- Standalone `file://` mode relies on DuraCron CORS support; without CORS the browser cannot read responses (no `no-cors` fallback). The bundled container console on port `8080` avoids this with a same-origin proxy.
+- The bundled console port `8080` has no authentication of its own and proxies the management API; publish it only for local debugging, never expose it publicly in production.
 - Management APIs do not expose raw job rows or lease internals; the queue view shows active runs, current nodes, progress, and event logs. Enable `ENGINE_DEBUG_DB_API=true` to inspect `execution_jobs` in the Database page.
 - Polling is timer-based (1 s minimum), not WebSocket/SSE.
 - Some views paginate (methods, plugins, runs); tasks, routes, and schedules are fetched in full for simplicity in local debugging.
@@ -143,6 +148,7 @@ tools/debugger/
 ├── js/views-modules.js        # Methods, plugins, routes, schedules
 ├── js/views-tools.js          # Webhook debugging, API console
 ├── js/views-database.js       # Table viewer, opt-in business editor and read-only SQL
+├── js/views-examples.js       # Bundled example plugin ZIP downloads and example Tasks
 ├── js/workspace.js            # Profiles, tabs, request policy and navigation
 ├── js/editor.js               # JSON editing and recovery
 ├── js/graph.js                # SVG graphs and comparisons
@@ -174,7 +180,7 @@ Run from tools/debugger with a development checkout. The static application has 
 
 | Check | Procedure | Recorded result |
 | --- | --- | --- |
-| A, B, C · simulated DOM | Run `node tests/workbench.cjs` with linkedom 0.18.12 available to Node. Uses index.html, local scripts and a fake transport. | 47 checks passed on Node 22.22.2. Includes all 20 navigation entries (including the Task Builder view), isolation, delayed reads, writes, recovery, graph examples, partial pagination, row identity and conflicts. |
+| A, B, C · simulated DOM | Run `node tests/workbench.cjs` with linkedom 0.18.12 available to Node. Uses index.html, local scripts and a fake transport. | 48 checks passed on Node 22.22.2. Includes all 21 navigation entries (including the Examples view and Task Builder), isolation, delayed reads, writes, recovery, graph examples, partial pagination, row identity and conflicts. |
 | Task Builder · Chrome | Headless Chrome opens index.html with a mocked methods list, loads every template, builds If/Case/Loop/Parallel/Subflow blocks and tests nested slot editing, collapsible blocks (per-block toggle, summary, Collapse/Expand all, state across re-renders), the `$ref` picker (grouping, filter, value/chips/definition updates), visual JSON + `$ref` tree editing (condition operator/operand edits, property add/rename/remove, response body, subflow mappings, raw JSON fallback), output mapping chips, local checks, graph view, Validate Draft, Save Draft and Open in JSON editor. All eight generated template definitions also pass the engine `validate_task_draft` and `validate_graph` with zero errors. | Passed (2026-12-25). |
 | Isolated fixture | Open tests/fixture.html directly. The page replaces storage and transport within its own document. | 11 checks passed in a simulated DOM. Native browser execution unverified. |
 | B, C · Engine HTTP contracts | Run `../../.venv/bin/python -B tests/engine_smoke.py` with project development dependencies. Uses FastAPI TestClient, an isolated temporary directory and a synthetic token. | Passed Task create/update/publish, Run and event reads, business edits, 409 rejection and engine read-only flag. No deployed service contacted. |

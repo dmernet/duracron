@@ -21,6 +21,13 @@ fi
 HOST="${ENGINE_HOST:-0.0.0.0}"
 PORT="${ENGINE_PORT:-8000}"
 
+# Built-in debug console: static UI plus same-origin API proxy on port 8080.
+# Do not publish this port in production (or set ENGINE_DEBUGGER_ENABLED=false).
+if [ "${ENGINE_DEBUGGER_ENABLED:-true}" = "true" ]; then
+    echo "[entrypoint] starting debug console on ${ENGINE_DEBUGGER_HOST:-0.0.0.0}:${ENGINE_DEBUGGER_PORT:-8080}"
+    python /app/scripts/debugger_server.py &
+fi
+
 # DuraCron is a single-instance engine: always run exactly one uvicorn worker process.
 # Concurrency is handled inside the process by the built-in WorkerPool.
 exec python -m uvicorn app.main:app \

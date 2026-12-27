@@ -20,8 +20,12 @@ const NODE_TYPE_LABELS = {
   loop: 'Loop', parallel: 'Parallel', 'parallel.join': 'Join', subflow: 'Subflow', response: 'Response'
 };
 
+const SERVED_DEFAULT_URL = (typeof location !== 'undefined' && /^https?:$/.test(location.protocol) && location.origin && location.origin !== 'null')
+  ? location.origin
+  : 'http://localhost:8000';
+
 const state = {
-  baseUrl: 'http://localhost:8000',
+  baseUrl: SERVED_DEFAULT_URL,
   token: '',
   rememberToken: false,
   connected: false,
@@ -350,8 +354,7 @@ async function copyText(text, okMessage = 'Copied to clipboard') {
   }
 }
 
-function downloadJson(filename, obj) {
-  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+function downloadBlob(filename, blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -360,6 +363,10 @@ function downloadJson(filename, obj) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+function downloadJson(filename, obj) {
+  downloadBlob(filename, new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -486,7 +493,7 @@ async function transport(method, path, opts = {}) {
     res.error = {
       code: 'NETWORK_ERROR',
       message: e && e.name === 'AbortError' ? `Request timeout (${timeoutMs} ms)` : (e && e.message ? e.message : 'Network request failed'),
-      details: [{ hint: 'Make sure the instance is running, the URL is correct, and CORS is configured CORS(ENGINE_CORS_ORIGINS)' }]
+      details: [{ hint: 'Make sure the instance is running and the URL is correct. The bundled console on port 8080 proxies the API without CORS; a page opened from file:// needs ENGINE_CORS_ORIGINS configured' }]
     };
   }
 
@@ -694,8 +701,7 @@ function connectedBannerHtml() {
       <div class="alert-title">Cannot connect to DuraCron instance (network error or CORS blocked)</div>
       <div>Make sure the instance is running locally, the URL is correct, and the browser is allowed to make cross-origin requests. When this static page is opened directly, the browser sends <code>Origin: null</code> cross-origin requests, and DuraCron has CORS disabled by default. CORS. Set the environment variable <code>ENGINE_CORS_ORIGINS</code>:</div>
       <div class="mt-8">
-        <div class="cmd">ENGINE_CORS_ORIGINS='*' python -m uvicorn app.main:app --host 127.0.0.1 --port 8000<button class="btn ghost sm copy-btn" data-copy-text="ENGINE_CORS_ORIGINS='*' python -m uvicorn app.main:app --host 127.0.0.1 --port 8000" type="button">Copy</button></div>
-        <div class="cmd">docker run ... -e ENGINE_CORS_ORIGINS='*' duracron<button class="btn ghost sm copy-btn" data-copy-text="-e ENGINE_CORS_ORIGINS='*'" type="button">Copy</button></div>
+        <div class="cmd">docker run -d --name duracron -p 8000:8000 -e ENGINE_CORS_ORIGINS='*' -e ENGINE_SEED_EXAMPLES=true -v duracron_data:/app/data -v duracron_plugins:/app/plugins duracron<button class="btn ghost sm copy-btn" data-copy-text="docker run -d --name duracron -p 8000:8000 -e ENGINE_CORS_ORIGINS='*' -e ENGINE_SEED_EXAMPLES=true -v duracron_data:/app/data -v duracron_plugins:/app/plugins duracron" type="button">Copy</button></div>
       </div>
       <div class="small muted mt-8">Stricter option: allow only the current page origin or <code>null</code>, for example <code>ENGINE_CORS_ORIGINS='null,http://localhost:5173'</code>. Restart DuraCron and refresh this page after changing it. If the browser asks for Local Network Access permission, allow it.</div>
     </div>

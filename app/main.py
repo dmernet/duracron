@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from fastapi import FastAPI, Request
 
-from app.api import artifacts_api, bundles_api, debug, introspection_api, legacy, management, notifications_api, observability_api, run_ops_api, runtime_api, secrets_api, signals_api, stats_api, testing_api, v1, webhooks
+from app.api import artifacts_api, bundles_api, debug, examples_api, introspection_api, legacy, management, notifications_api, observability_api, run_ops_api, runtime_api, secrets_api, signals_api, stats_api, testing_api, v1, webhooks
 from app.api.common import ok, register_exception_handlers
 from app.api.middleware import ManagementMiddleware
 from app.core.config import Settings
@@ -112,6 +112,7 @@ def create_app(settings: Optional[Settings] = None, engine: Optional[Engine] = N
     app.include_router(stats_api.metrics_router)
     app.include_router(bundles_api.router, prefix="/api/v1")
     app.include_router(testing_api.router, prefix="/api/v1")
+    app.include_router(examples_api.router, prefix="/api/v1")
     app.include_router(debug.router)
     from app.assets import router as asset_router
     app.include_router(asset_router)

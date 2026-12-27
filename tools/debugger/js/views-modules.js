@@ -320,7 +320,7 @@ function viewPlugins(root) {
           <div class="uz-icon">${icon('upload', 20)}</div>
           <div class="uz-text">
             <strong id="uzFileName">Drag a plugin ZIP here, or click to choose a file</strong>
-            <span id="uzFileMeta">Example: examples/plugins/inventory_plugin (package it as ZIP)</span>
+            <span id="uzFileMeta">Download the example ZIP from the Examples page, or choose a local plugin ZIP</span>
           </div>
           <input type="file" id="pluginFile" accept=".zip,application/zip" class="hidden">
           <button class="btn" id="chooseZipBtn" type="button">Choose ZIP</button>
@@ -358,7 +358,7 @@ function viewPlugins(root) {
     selectedFile = file || null;
     if (!selectedFile) {
       fileNameEl.textContent = 'Drag a plugin ZIP here, or click to choose a file';
-      fileMetaEl.textContent = 'Example: examples/plugins/inventory_plugin (package it as ZIP)';
+      fileMetaEl.textContent = 'Download the example ZIP from the Examples page, or choose a local plugin ZIP';
       uploadBtn.disabled = true;
       return;
     }

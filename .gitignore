@@ -3,6 +3,8 @@
 /.venv
 /.tmp/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 __pycache__/
 *.py[cod]
 .DS_Store
@@ -14,7 +16,3 @@ __pycache__/
 *.sqlite*
 *.log
 .coverage
-
-/build/
-/dist/
-/*.egg-info/

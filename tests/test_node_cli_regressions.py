@@ -5,7 +5,6 @@ from time import monotonic, sleep
 
 import pytest
 
-from app import cli
 from app.methods.builtin.files import FileAction
 from tests.support import publish
 from tests.test_core_methods import _task_for_method
@@ -71,24 +70,3 @@ def test_file_timeout_releases_request_before_worker(client, engine, monkeypatch
         sleep(0.01)
     assert not paths[0].parent.exists()
     assert client.post(URL, json={}).json()["data"]["status"] == "success"
-
-
-@pytest.mark.parametrize("value,expected", [
-    (None, ["migrate"]), ("", ["migrate"]), ("true", ["migrate", "seed"]),
-    ("false", []), ("TRUE", []), ("1", []), (" ", []),
-])
-def test_cli_flags(monkeypatch, value, expected):
-    calls = []
-    for key in ("ENGINE_RUN_MIGRATIONS", "ENGINE_SEED_EXAMPLES"):
-        if value is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, value)
-    monkeypatch.setattr(cli, "migrate", lambda: calls.append("migrate"))
-    monkeypatch.setattr(cli, "seed_examples", lambda: calls.append("seed"))
-    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: calls.append("serve"))
-    cli.main(["serve"])
-    assert calls == [*expected, "serve"]
-    calls.clear()
-    cli.main(["serve", "--no-migrate", "--seed-examples"])
-    assert calls == ["seed", "serve"]

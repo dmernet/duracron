@@ -23,9 +23,9 @@ Failure:
 
 ### 1.2 Authentication
 
-- `/tasks*`, `/runs*`, `/methods*`, `/plugins*`, `/routes*`, `/schedules*`, and `/debug/db*` are management APIs. When `ENGINE_ADMIN_TOKEN` is configured, they require `Authorization: Bearer <token>`; otherwise they return 401 `UNAUTHORIZED`. Without a configured token, requests are allowed and a warning is logged at startup.
+- `/tasks*`, `/runs*`, `/methods*`, `/plugins*`, `/routes*`, `/schedules*`, `/api/v1/examples*`, and `/debug/db*` are management APIs. When `ENGINE_ADMIN_TOKEN` is configured, they require `Authorization: Bearer <token>`; otherwise they return 401 `UNAUTHORIZED`. Without a configured token, requests are allowed and a warning is logged at startup.
 - `/webhooks/{route_path}`, `/healthz`, and `/readyz` do not require a token.
-- CORS is disabled by default. Setting `ENGINE_CORS_ORIGINS` (comma-separated origins or `*`, e.g. `null,http://localhost:5173`) enables CORS for the API: all methods and request headers are allowed, credentials are not allowed (`allow_credentials=false`), and preflight requests return 200. Static pages opened from `file://` use the `null` origin and need `null` or `*` in the allowlist.
+- CORS is disabled by default. Setting `ENGINE_CORS_ORIGINS` (comma-separated origins or `*`, e.g. `null,http://localhost:5173`) enables CORS for the API: all methods and request headers are allowed, credentials are not allowed (`allow_credentials=false`), and preflight requests return 200. Static pages opened from `file://` use the `null` origin and need `null` or `*` in the allowlist. The bundled debug console served by the container on port `8080` proxies API calls on the same origin and therefore needs no CORS configuration.
 - The database debug API `/debug/db/*` is disabled by default. Setting `ENGINE_DEBUG_DB_API=true` enables it; it remains protected by the admin token (see §2.8).
 
 ### 1.3 Pagination
@@ -191,6 +191,17 @@ These endpoints are **disabled by default** and available only when the engine i
 Set `ENGINE_DEBUG_DB_WRITE=true` in addition to `ENGINE_DEBUG_DB_API=true` for local editing. The table list and table details expose `editable`. Actions are `create` with `columns` (an automatic integer id is included), `add_column` with `column`, and `insert` or `update` with a `values` object. Column definitions contain `name` and `type` (TEXT, INTEGER, NUMERIC or REAL). Updates require the matching `row_id` and `revision` from the table response's parallel `edits` array. A stale row returns 409. Editing requires an ordinary rowid table and SQLite 3.37 or later.
 
 For browsing and queries, connections use SQLite URI `mode=ro` plus `PRAGMA query_only=ON`; arbitrary SQL additionally runs under `sqlite3.set_authorizer` allowing only SELECT / READ / FUNCTION / RECURSIVE. Table identifiers are matched exactly against `sqlite_master` and then double-quoted. Both the engine database (`engine.db`) and the business database (`business.db`) can be inspected.
+
+### 2.9 Examples Catalog (Bundled Examples API)
+
+These management endpoints expose the example plugins and Tasks shipped in the image. They support manual testing from the debug console **Examples** page and are available only under `/api/v1`.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/v1/examples` | Returns `{"plugins": [...], "tasks": [...]}`: for each plugin `plugin_id`, `name`, `version`, `description`, `method_count`, `methods`, `filename`; for each Task `task_id`, `name`, `version`, `description`, `trigger_types`, `category`, `requires_plugin`, `source`, `definition`. |
+| GET | `/api/v1/examples/plugins/{plugin_id}/download` | Returns an `application/zip` attachment with `Content-Disposition: attachment; filename="<plugin_dir>.zip"` containing the plugin package in the upload layout accepted by `POST /plugins/upload`. Unknown `plugin_id` returns 404 `NOT_FOUND`. |
+
+The ZIP is built from `examples/plugins/<plugin_dir>` on request (source files only; `__pycache__`, `.pyc`, and `.DS_Store` are excluded), so it always matches the running image. Downloaded plugins still follow the normal upload, enable, and dependency rules.
 
 ## 3. Error Codes
 

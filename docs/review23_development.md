@@ -1,6 +1,6 @@
 # Review 23 development handoff
 
-**HOLD**. These are working-tree checks on macOS arm64, CPython 3.12.16 and SQLite 3.54.1. No candidate commit, tested Linux image, approval or deployment is implied. The release contract and blank register remain in the sibling [23](../../requirements/23_Requirements_Gap_Audit_and_Remediation_Plan.md) and [23A](../../requirements/23A_Release_Acceptance.md) files.
+**HOLD**. These are working-tree checks on macOS arm64, CPython 3.12.16 and SQLite 3.54.1. No candidate commit, tested Linux image, approval or deployment is implied. The release contract and blank acceptance register are maintained outside this repository as documents 23 and 23A.
 
 ## Changes and operator actions
 
