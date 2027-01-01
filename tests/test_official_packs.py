@@ -12,7 +12,7 @@ def _pack_zip(pack_dir: str) -> bytes:
 
 
 def _enable(client, plugin_id, version):
-    assert upload_plugin(client, _pack_zip(os.path.join("examples", "plugins", plugin_id.replace(".", "_")))).status_code == 201
+    assert upload_plugin(client, _pack_zip(os.path.join("tests", "fixtures", "plugins", plugin_id.replace(".", "_")))).status_code == 201
     r = client.post(f"/plugins/{plugin_id}/versions/{version}/enable")
     assert r.status_code == 200, r.text
 
@@ -41,19 +41,19 @@ def test_data_pack_installs_and_parses_csv(client):
 
 def test_data_pack_yaml(client):
     _enable(client, "duracron.data", "1.0.0")
-    from examples.plugins.duracron_data.methods.data import yaml_parse
+    from fixtures.plugins.duracron_data.methods.data import yaml_parse
     out = yaml_parse(None, {"text": "name: alice\nage: 30\n", "multi_document": False})
     assert out["data"] == {"name": "alice", "age": 30}
 
 
 def test_data_pack_xml(client):
-    from examples.plugins.duracron_data.methods.data import xml_parse
+    from fixtures.plugins.duracron_data.methods.data import xml_parse
     out = xml_parse(None, {"text": "<root><a>1</a><a>2</a></root>"})
     assert out["data"]["root"]["a"] == ["1", "2"]
 
 
 def test_comms_email_deterministic_message_id():
-    from examples.plugins.duracron_comms.methods.comms import email_smtp
+    from fixtures.plugins.duracron_comms.methods.comms import email_smtp
 
     class _Ctx:
         idempotency_key = "run_abc123"
@@ -67,7 +67,7 @@ def test_comms_email_deterministic_message_id():
 
 
 def test_feishu_sign_vector():
-    from examples.plugins.duracron_comms.methods.comms import _feishu_sign
+    from fixtures.plugins.duracron_comms.methods.comms import _feishu_sign
     import base64, hashlib, hmac
     ts = "1599360473"
     expected = base64.b64encode(hmac.new((ts + "\ndemo-secret").encode("utf-8"), b"", hashlib.sha256).digest()).decode("ascii")
@@ -75,7 +75,7 @@ def test_feishu_sign_vector():
 
 
 def test_dingtalk_sign_vector():
-    from examples.plugins.duracron_comms.methods.comms import _dingtalk_sign
+    from fixtures.plugins.duracron_comms.methods.comms import _dingtalk_sign
     import base64, hashlib, hmac
     ts = "1599360473123"
     string_to_sign = (ts + "\ndemo-secret").encode("utf-8")

@@ -40,7 +40,7 @@ REF = MethodRef("testkit", "1.0.0", "testkit.echo", "1.0.0")
 ])
 def test_preflight(setting, value, tmp_path):
     root = tmp_path / "absent"
-    env = dict(os.environ, ENGINE_DATA_DIR=str(root), ENGINE_SEED_EXAMPLES="true")
+    env = dict(os.environ, ENGINE_DATA_DIR=str(root))
     env[setting] = value
     result = subprocess.run([sys.executable, "-m", "app.backends"], env=env,
                             capture_output=True, text=True, timeout=15)
@@ -237,7 +237,7 @@ async def test_fake_backend_no_import(settings):
     eng.plugin_manager.enable_plugin("testkit", "1.0.0")
     await eng.startup()
     try:
-        rid = _submit(eng, _method_task("fake", "testkit.echo", {"text": "中文", "empty": None}))
+        rid = _submit(eng, _method_task("fake", "testkit.echo", {"text": "café", "empty": None}))
         assert (await asyncio.to_thread(poll_run_backend, eng.backend, rid))["status"] == "success"
     finally:
         await eng.shutdown()

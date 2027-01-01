@@ -29,3 +29,16 @@ plugins
 *.log
 .env
 .env.*
+.idea/
+.vscode/
+.coverage*
+coverage.xml
+htmlcov/
+build/
+dist/
+*.egg-info/
+docs/examples/
+scripts/check_english.py
+scripts/review22_probe.py
+scripts/review23_nginx.conf
+scripts/review23_soak.py

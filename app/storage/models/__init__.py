@@ -492,7 +492,7 @@ bundle_imports = Table(
 )
 
 # ---------------------------------------------------------------------------
-# Debug console test runner history
+# Test runner history
 # ---------------------------------------------------------------------------
 debug_test_runs = Table(
     "debug_test_runs",

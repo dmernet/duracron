@@ -54,8 +54,7 @@ def test_all_keys(monkeypatch, settings_factory):
 
 
 @pytest.mark.parametrize("raw", [None, "", "true", "false", "TRUE", "1", " "])
-@pytest.mark.parametrize("flag", ["ENGINE_RUN_MIGRATIONS", "ENGINE_SEED_EXAMPLES"])
-def test_flags(tmp_path, raw, flag):
+def test_migration_flag(tmp_path, raw):
     import subprocess
     from pathlib import Path
 
@@ -66,20 +65,15 @@ def test_flags(tmp_path, raw, flag):
     stub.chmod(0o700)
     env = {
         "PATH": str(tmp_path),
-        "ENGINE_RUN_MIGRATIONS": "true",
-        "ENGINE_SEED_EXAMPLES": "true",
     }
-    if raw is None:
-        del env[flag]
-    else:
-        env[flag] = raw
+    if raw is not None:
+        env["ENGINE_RUN_MIGRATIONS"] = raw
     script = Path("scripts/entrypoint.sh").read_text().replace("cd /app", "cd .")
     subprocess.run(["/bin/sh", "-c", script], cwd=tmp_path, env=env, check=True)
     calls = (tmp_path / "calls").read_text()
     assert ("upgrade head" in calls) == (
         env.get("ENGINE_RUN_MIGRATIONS") in (None, "", "true")
     )
-    assert ("seed_examples" in calls) == (env.get("ENGINE_SEED_EXAMPLES") == "true")
     assert "uvicorn" in calls
     (tmp_path / "calls").write_text("")
     assert (
@@ -91,7 +85,7 @@ def test_flags(tmp_path, raw, flag):
         == 7
     )
     calls = (tmp_path / "calls").read_text()
-    assert "uvicorn" not in calls and "seed_examples" not in calls
+    assert "uvicorn" not in calls
 
 
 def test_engines(settings_factory):

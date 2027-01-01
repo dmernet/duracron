@@ -21,18 +21,14 @@ This document covers environment variables, Docker build/run, Alembic migrations
 | `ENGINE_HOST` | `0.0.0.0` | Listen address (container entrypoint only) |
 | `ENGINE_PORT` | `8000` | Listen port (entrypoint and HEALTHCHECK) |
 | `ENGINE_DATA_DIR` | `/app/data` in container (when `/app` exists), else `./data` | Data directory; determines default DB and business DB locations |
-| `ENGINE_DEBUGGER_ENABLED` | `true` | Container entrypoint only: start the bundled debug console static server and API proxy. Set `false` to disable it entirely |
-| `ENGINE_DEBUGGER_HOST` | `0.0.0.0` | Debug console listen address inside the container |
-| `ENGINE_DEBUGGER_PORT` | `8080` | Debug console listen port inside the container; publish with `-p 8080:8080` only for local debugging |
 | `ENGINE_PLUGIN_EXECUTION_BACKEND` | `inprocess` | Trusted Python plugins in the Engine process. No sandbox. |
 | `ENGINE_RATE_LIMIT_BACKEND` | `inmemory` | Per-Engine fixed UTC minute windows. Counters reset on restart. |
 | `ENGINE_DATABASE_URL` | `sqlite:///<data_dir>/engine.db` | DuraCron DB URL; SQLite files only (`sqlite:///...` or `sqlite+pysqlite:///...`); `:memory:` rejected |
 | `ENGINE_BUSINESS_DATABASE_URL` | `business.db` next to engine DB | Business DB used by `core.db_query` / `core.db_execute` |
 | `ENGINE_PLUGIN_DIR` | `/app/plugins` in container (when `/app` exists), else `./plugins` | Plugin install/backup/staging directory |
 | `ENGINE_RUN_MIGRATIONS` | `true` | Entrypoint only: runs `python -m alembic -c /app/alembic.ini upgrade head` before startup when `true`; skips otherwise |
-| `ENGINE_SEED_EXAMPLES` | `false` | Entrypoint only: runs `python scripts/seed_examples.py` (idempotent) after migrations and before the server starts. If seeded later via `docker exec`, restart the container to load plugin methods |
 | `ENGINE_CORS_ORIGINS` | Empty (disabled) | Comma-separated origins or `*`, e.g. `null` (file:// pages) or `null,http://localhost:5173`. Enables CORS headers on the API with all methods/headers allowed, no credentials (`allow_credentials=false`), and preflight support. Debugging only; restrict origins in production |
-| `ENGINE_DEBUG_DB_API` | `false` | Enables read-only DB inspection endpoints `/debug/db/tables`, `/debug/db/tables/{table}`, `/debug/db/query` for the debug console Database page. Disabled by default; admin-token protected; SQLite `mode=ro` + `query_only` + authorizer allowlist; single `SELECT / WITH / EXPLAIN` only (max 500 rows) |
+| `ENGINE_DEBUG_DB_API` | `false` | Enables read-only DB inspection endpoints `/debug/db/tables`, `/debug/db/tables/{table}`, `/debug/db/query`. Disabled by default; admin-token protected; SQLite `mode=ro` + `query_only` + authorizer allowlist; single `SELECT / WITH / EXPLAIN` only (max 500 rows) |
 | `ENGINE_LOG_LEVEL` | `INFO` | Log level (`DEBUG` / `INFO` / `WARNING` / `ERROR`) |
 
 ### Backend preflight
@@ -116,13 +112,11 @@ docker build --pull=false \
 
 `Dockerfile` uses `python:3.13-slim` (overridable via `BASE_IMAGE`):
 - Installs the pinned runtime dependencies from `requirements.txt` as a cacheable dependency layer (`PIP_INDEX_URL` defaults to `https://pypi.org/simple`);
-- Copies `app/ alembic/ alembic.ini scripts/ examples/ docs/ tools/debugger/ README.md`;
+- Includes the application, migrations, operational scripts and documentation. Test fixtures and walkthrough assets stay in the source checkout.
 - Creates system group/user `duracron`, owns `/app`, creates `/app/data` and `/app/plugins`;
-- `USER duracron` (non-root), `EXPOSE 8000 8080`, volumes `/app/data` and `/app/plugins`;
+- `USER duracron` (non-root), `EXPOSE 8000`, volumes `/app/data` and `/app/plugins`;
 - `HEALTHCHECK` calls `http://127.0.0.1:${ENGINE_PORT:-8000}/healthz` every 15 seconds;
-- `ENTRYPOINT ["/app/scripts/entrypoint.sh"]`: runs `alembic upgrade head` according to `ENGINE_RUN_MIGRATIONS`, optionally `scripts/seed_examples.py` according to `ENGINE_SEED_EXAMPLES`, starts `scripts/debugger_server.py` on port `8080` when `ENGINE_DEBUGGER_ENABLED=true`, then `exec python -m uvicorn app.main:app --host ${ENGINE_HOST} --port ${ENGINE_PORT} --workers 1 --proxy-headers`.
-
-> **Verification record (2026-12-19, Docker 29.9.2 / linux)**: image built in about 1 minute (mostly dependency installation); startup ran migrations automatically; `HEALTHCHECK` became `healthy`; `/healthz` and `/readyz` passed; running `scripts/seed_examples.py` twice (second run skipped all) then restarting reloaded the plugin and preserved runs/idempotency keys; webhook returned 200 early in about 0.06 s and background nodes finished `success`; management API run creation, idempotency replay (201/200 + `duplicate=true`), `/methods`, `/plugins`, `/openapi.json`, and the debug DB API with `ENGINE_DEBUG_DB_API=true` were verified.
+- The entrypoint optionally applies migrations and starts one uvicorn worker.
 
 ### 3.2 Run
 
@@ -131,7 +125,6 @@ docker run -d --name duracron \
   -p 8000:8000 \
   -e ENGINE_ADMIN_TOKEN='change-me-to-a-long-random-token' \
   -e ENGINE_LOG_LEVEL=INFO \
-  -e ENGINE_SEED_EXAMPLES=true \
   -v duracron_data:/app/data \
   -v duracron_plugins:/app/plugins \
   duracron
@@ -141,7 +134,7 @@ docker run -d --name duracron \
 - With host bind mounts (`-v /srv/duracron/data:/app/data -v /srv/duracron/plugins:/app/plugins`), ensure the host directories are writable by the container `duracron` user (inspect uid/gid with `docker run --rm --entrypoint id duracron` and `chown -R` on the host). Restrict the bind-mounted data directory to the service account and keep it exclusive to a single container: SQLite WAL does not support multiple writers or shared network filesystems.
 - Optional `--env-file duracron.env` passes environment variables (never commit tokens).
 - If a custom data location is required, set `ENGINE_DATA_DIR` (and mount the volume at that path); default database URLs are derived from it.
-- **Example data**: `-e ENGINE_SEED_EXAMPLES=true` idempotently imports the example plugin/tasks/route/schedule on every startup before the server starts, so the plugin is loaded in the same startup. If you instead run `docker exec duracron python scripts/seed_examples.py` after startup, the record is written but the running process does not hot-load it; `docker restart duracron` before calling `inventory.*` (otherwise 409 `METHOD_DISABLED`).
+
 - Checks: `docker inspect --format '{{.State.Health.Status}}' duracron` should be `healthy`; `curl http://127.0.0.1:8000/readyz` returns `{"success":true,"data":{"status":"ready","checks":{...}}}`.
 - Orchestrators: use `/healthz` for liveness and `/readyz` for readiness (returns 503 `UNAVAILABLE` with details for database, plugin directory, workers, etc.).
 
@@ -149,27 +142,7 @@ docker run -d --name duracron \
 
 Packages are never installed at runtime. Every package in a plugin's `requirements.txt` must already be present in the Docker image: add it to `requirements.txt` and rebuild the image. Otherwise enabling returns 422 `PLUGIN_LOAD_FAILED` (`details[].missing_requirements`) and status `failed`.
 
-### 3.4 Built-in Debug Console (Port 8080)
-
-The image bundles `tools/debugger/` and the container entrypoint starts `scripts/debugger_server.py` on port `8080` by default (`ENGINE_DEBUGGER_ENABLED=true`). The server returns the static console assets and proxies every non-static request (API, webhooks, OpenAPI docs) to the engine on `127.0.0.1:${ENGINE_PORT}`. Because the console and API share one origin, **no `ENGINE_CORS_ORIGINS` configuration is needed** in this mode.
-
-```bash
-# Local debugging only: publish the console port in addition to the API port
-docker run -d --name duracron \
-  -p 8000:8000 -p 8080:8080 \
-  -e ENGINE_ADMIN_TOKEN='change-me-to-a-long-random-token' \
-  -v duracron_data:/app/data -v duracron_plugins:/app/plugins \
-  duracron
-# Open http://localhost:8080/ and click Test Connection
-```
-
-- **Production**: omit `-p 8080:8080` (or set `-e ENGINE_DEBUGGER_ENABLED=false`). Publishing port `8080` exposes the same API surface as port `8000` through the proxy, so treat it as equally sensitive; management routes still require `ENGINE_ADMIN_TOKEN`. The static UI itself has no login. On user-defined Docker networks other containers can reach port `8080`, so disable it or isolate the network when that matters.
-- Standalone mode: opening `tools/debugger/index.html` from `file://` still works with `ENGINE_CORS_ORIGINS='null'` (or an explicit list such as `null,http://localhost:5173`). `*` allows any page to call the API and is for local debugging only. CORS does not change authentication; keep it disabled in production unless needed.
-- Database pages need `ENGINE_DEBUG_DB_API=true` (default off; admin token required; read-only SQL and table browsing, with read-only guarantees in `docs/api.md` §2.8). `ENGINE_DEBUG_DB_WRITE=true` additionally enables editing `business.db` tables for trusted development instances; `engine.db` always stays read-only.
-- The **Examples** page lists bundled example plugins and Tasks. It downloads plugin ZIPs from `GET /api/v1/examples/plugins/{plugin_id}/download` for manual upload via `POST /plugins/upload`, and can create draft Tasks from bundled examples.
-- Full console details: `tools/debugger/README.md`.
-
-### 3.5 Post-Build Verification Checklist
+### 3.4 Post-Build Verification Checklist
 
 ```bash
 docker run --rm duracron python -c "import app.main; print('import ok')"
@@ -177,7 +150,7 @@ docker run --rm --entrypoint sh duracron -c 'python -m alembic -c /app/alembic.i
 docker run -d --name duracron-smoke -p 18000:8000 -e ENGINE_ADMIN_TOKEN=smoke duracron
 curl -sf http://127.0.0.1:18000/healthz
 curl -sf -H 'Authorization: Bearer smoke' http://127.0.0.1:18000/readyz
-docker exec duracron-smoke python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/').status)"
+
 docker rm -f duracron-smoke
 ```
 
@@ -245,7 +218,7 @@ Restore: stop the container, replace `engine.db` (remove leftover `-wal`/`-shm` 
 - Configure per-route webhook authentication and rate limits; deploy behind a gateway/internal network. Always set `ENGINE_ADMIN_TOKEN` for management APIs and terminate HTTPS at a proxy (`--proxy-headers` is enabled in the entrypoint).
 - `/runs/{id}/resume` requires explicit `{"confirm_side_effect": true}` for `SIDE_EFFECT_UNCONFIRMED`; late commits from stale workers are rejected by fencing tokens after resume.
 - legacy loops support `for_each`. dc1 adds `while` and `do_while`. `parallel.join` supports `wait_policy="all"` only; Task `output_schema` is declarative only and not enforced.
-- Automated tests: `python -m pytest -q` (see the repository README for the current suite and coverage). Docker image build, container startup, health checks, example seeding, webhook behavior, restart persistence, the built-in debug console on port `8080`, the examples download endpoints, and the optional debug DB API are verified on Docker 29.9.x (see §3.1). The debug console is also verified with headless Chrome against a local engine (connection, queue, run details, task validation/run, examples page, plugin/method/route/schedule views, webhook/API debugging, database browsing, SQL queries, and write-SQL rejection).
+- Run Engine tests with `python -m pytest -q`.
 
 ## 9. Troubleshooting
 
@@ -263,7 +236,6 @@ Restore: stop the container, replace `engine.db` (remove leftover `-wal`/`-shm` 
 | Schedules do not fire as expected | Check `enabled`, `next_fire_at`, system clock/timezone; `misfire_policy=skip` skips firings earlier than `now - 2s`; `overlap_policy=skip` skips when an active run exists for the same schedule; full concurrency defers to the next tick |
 | New run returns 409 `METHOD_DISABLED` | The method's plugin is disabled/uninstalled/not loaded; re-enable the plugin or use an available method |
 | 429 `CONCURRENCY_LIMIT_EXCEEDED` | Active runs reached `ENGINE_MAX_CONCURRENT_RUNS`; wait for existing runs or raise the limit |
-| Debug console cannot connect / CORS errors | When using the bundled console (`-p 8080:8080`), open `http://localhost:8080/` and leave the default instance URL (same-origin proxy, no CORS needed). A page opened from `file://` needs `ENGINE_CORS_ORIGINS='null'` or the exact page origin; allow Local Network Access if the browser prompts. If port `8080` is not published, either publish it for debugging or disable it with `ENGINE_DEBUGGER_ENABLED=false` in production |
 | Database page reports viewer API disabled | Start with `ENGINE_DEBUG_DB_API=true` and restart; endpoints stay read-only and admin-token protected |
 | Log output shows `Logging error` | Legacy placeholder bug fixed in this version; when adding logs always use `logger.info("msg %s", kv({...}))` |
 

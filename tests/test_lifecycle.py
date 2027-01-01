@@ -94,7 +94,7 @@ def test_checkpoint_codec_and_dedup(engine):
     rid = _submit(engine, simple_log_task("snap"))
     state = engine.backend.get_execution_state(rid)
     engine.settings.checkpoint_keep = 2
-    state["large"] = "测试" * 20000
+    state["large"] = "⚙⚙" * 20000
     for n in range(5):
         state["counter"] = n
         v = engine.backend.save_checkpoint(rid, state)

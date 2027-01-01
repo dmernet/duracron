@@ -75,3 +75,95 @@ async def edit_business(request: Request) -> Any:
     _require_enabled(settings)
     body = await read_json_object(request, allow_empty=False, error_code=INVALID_REQUEST)
     return ok(await asyncio.to_thread(debug_editor.mutate, settings, body))
+
+
+async def _body(request: Request) -> dict:
+    return await read_json_object(request, allow_empty=False, error_code=INVALID_REQUEST)
+
+
+def _change_keys(body: dict) -> dict:
+    return {key: body[key] for key in ("name", "type", "notnull", "default") if key in body}
+
+
+@router.post("/business/tables", summary="Create a business table (debug write mode)")
+async def create_business_table(request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(debug_editor.create_table, settings, body.get("name"), body.get("columns")))
+
+
+@router.patch("/business/tables/{table}", summary="Rename a business table (debug write mode)")
+async def rename_business_table(table: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(
+        debug_editor.rename_table, settings, table, body.get("name"), body.get("schema_revision")))
+
+
+@router.delete("/business/tables/{table}", summary="Delete a business table (debug write mode)")
+async def delete_business_table(table: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    schema_rev = request.query_params.get("schema_revision")
+    return ok(await asyncio.to_thread(debug_editor.drop_table, settings, table, schema_rev))
+
+
+@router.post("/business/tables/{table}/columns", summary="Add a column to a business table (debug write mode)")
+async def add_business_column(table: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(
+        debug_editor.add_column, settings, table, body.get("column"), body.get("schema_revision")))
+
+
+@router.patch("/business/tables/{table}/columns/{column}", summary="Rename or alter a business column (debug write mode)")
+async def alter_business_column(table: str, column: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(
+        debug_editor.alter_column, settings, table, column, _change_keys(body), body.get("schema_revision")))
+
+
+@router.delete("/business/tables/{table}/columns/{column}", summary="Drop a business column (debug write mode)")
+async def drop_business_column(table: str, column: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    schema_rev = request.query_params.get("schema_revision")
+    return ok(await asyncio.to_thread(debug_editor.drop_column, settings, table, column, schema_rev))
+
+
+@router.post("/business/tables/{table}/rows", summary="Insert a business row (debug write mode)")
+async def insert_business_row(table: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(debug_editor.insert_row, settings, table, body.get("values")))
+
+
+@router.patch("/business/tables/{table}/rows/{row_id}", summary="Update one business row (debug write mode)")
+async def update_business_row(table: str, row_id: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(
+        debug_editor.update_row, settings, table, row_id, body.get("values"), body.get("revision")))
+
+
+@router.post("/business/tables/{table}/rows/delete", summary="Delete business rows (debug write mode)")
+async def delete_business_rows(table: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    body = await _body(request)
+    return ok(await asyncio.to_thread(debug_editor.delete_rows, settings, table, body.get("rows")))
+
+
+@router.delete("/business/tables/{table}/rows/{row_id}", summary="Delete one business row (debug write mode)")
+async def delete_business_row(table: str, row_id: str, request: Request) -> Any:
+    settings = request.app.state.engine.settings
+    _require_enabled(settings)
+    rows = [{"row_id": row_id, "revision": request.query_params.get("revision")}]
+    return ok(await asyncio.to_thread(debug_editor.delete_rows, settings, table, rows))

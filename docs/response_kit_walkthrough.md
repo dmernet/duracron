@@ -48,12 +48,12 @@ curl -N -X POST "$base/webhooks/demo/stream"
 curl -N -X POST "$base/webhooks/demo/sse"
 ```
 
-Expect Hello world in three writes for raw streaming, and three delta events followed by done for SSE. Network reads can combine writes. In Debugger inspect the first data time, last ID and terminal event. Stop closes the reader. A disconnected SSE producer can continue. Use Runs to cancel the Run. Raw output cannot be resumed.
+Expect Hello world in three writes for raw streaming, and three delta events followed by done for SSE. Network reads can combine writes. A disconnected SSE producer can continue. Use the cancellation endpoint to stop a Run. Raw output cannot be resumed.
 
 [Resume client](examples/resume.mjs) starts once and reconnects with GET and the last processed ID. In Node with fetch support run the following command.
 
 ```bash
-node --input-type=module -e 'import {readReport} from "./docs/examples/resume.mjs"; await readReport("http://127.0.0.1:8000", console.log)'
+node --input-type=module -e 'import {readReport} from "./docs/examples/resume.mjs"; await readReport("http://127.0.0.1:8000", value => process.stdout.write(String(value)))'
 ```
 
 For a header-authenticated Route set config.auth to
@@ -106,8 +106,8 @@ Use core.http_request version 1.1.0 for ordered form fields, multipart or artifa
 
 ## Verification
 
-Run python -m pytest -q with loopback binding enabled. For the browser smoke test install Playwright and Chrome locally and run node tools/debugger/tests/live.cjs. Repeat the stream tests through your own ingress before deployment. Local transport tests cannot establish proxy buffering or production recovery behavior.
+Run python -m pytest -q with loopback binding enabled. Repeat the stream tests through your own ingress before deployment. Local transport tests cannot establish proxy buffering or production recovery behavior.
 
-For a local Debugger opened from file://, set ENGINE_CORS_ORIGINS to the literal string null on the isolated test instance before startup. A wildcard configuration does not expose resume credentials to browser JavaScript. For hosted use, configure the exact trusted origin. In Methods open Functions and expand Preview built-in expressions. Submit the default sample to verify the result 2024-02-01. Use disposable inputs.
+For browser clients, configure an exact trusted origin. A wildcard does not expose resume credentials to JavaScript.
 
 Version 1.1.0 keeps the original Task IDs. Keep existing 1.0.0 pins installed during upgrades. The report reads the public fixture title and a trusted demo_templates row with id 1. Only an empty lookup falls back to the private page template. A query failure, null body or invalid placeholder fails rendering. Never populate these anonymous pages with account data. Set the demo_pages title to Ready to compare the two UTF-8 responses byte for byte.

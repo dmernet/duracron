@@ -17,8 +17,6 @@ This document describes the module boundaries, data model, execution and commit 
 | `app/routes` / `app/scheduler` | Webhook route CRUD and request mapping; cron schedule CRUD and tick loop | Create runs through RunService |
 | `app/api` | Management API (`/tasks`, `/runs`, `/methods`, `/plugins`, `/routes`, `/schedules`), debug DB API, webhook endpoints, unified envelope and error handlers | Calls only service-layer functions |
 | `app/api/debug.py` | Optional SQLite inspection endpoints for local debugging (`ENGINE_DEBUG_DB_API`) | Read-only SQLite connections; admin-protected |
-| `app/examples.py`, `app/api/examples_api.py` | Read-only catalog of bundled example plugins and Tasks plus example plugin ZIP downloads under `/api/v1/examples`; used by the debug console Examples page | Reads `examples/` only; admin-protected; no build step |
-| `scripts/debugger_server.py` | Container-side static server for `tools/debugger/` plus same-origin API proxy on port `8080` | Stdlib only; proxies to the local engine; disabled with `ENGINE_DEBUGGER_ENABLED=false`; must not be published in production |
 | `app/engine.py` | Composition root: wires dependencies in order; `startup()` loads plugins, runs recovery scan, starts workers/periodic recovery/scheduler | — |
 
 Key principle: task definitions and flow execution are unaware of the execution backend. The execution backend receives plain data objects (`RunSubmission`, `ClaimedJob`, `FailureInfo`, `CommitOutcome`); database connections never leak upward.
@@ -111,7 +109,7 @@ Table definitions live in `app/storage/models/__init__.py`; Alembic revisions `0
 - Run: `pending -> running <-> waiting -> (success | failed | cancelled | interrupted)`; cancellation in progress is `cancelling`. `interrupted` can return to active through explicit `resume`.
 - Node execution: `pending -> running -> success | failed | timeout | cancelled | interrupted | skipped` (returns to `pending` on retry).
 - Job: `pending -> running -> completed | failed | cancelled` (returns to `pending` on retry while preserving attempts).
-- Plugin version: `uploaded -> enabled <-> disabled`; `uploaded/enabled/disabled/failed` can become `uninstalled`; `uninstalled` (or other unreferenced states) can be deleted; load failures become `failed` with `last_error`.
+- Plugin version: `uploaded -> enabled <-> disabled`; `uploaded/enabled/disabled/failed` can become `uninstalled`; `uninstalled` can be enabled again (files are atomically restored from `cold_path` back to the install directory) or deleted; load failures become `failed` with `last_error`.
 - Task version: `draft -> published -> deprecated` (published versions cannot be edited or deleted).
 
 ### 5.2 Retries

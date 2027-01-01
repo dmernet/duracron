@@ -271,17 +271,25 @@ def create_test_run(engine, task_id, version, input_data, allow_side_effects, *,
 def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict, *,
               actor: str = "anonymous", request_id: Optional[str] = None) -> dict:
     """Single-node synchronous debug execution (document 11 section 4)."""
-    from app.core.errors import METHOD_DISABLED, METHOD_VERSION_NOT_FOUND
-    from app.methods.base import MethodBusinessError, MethodContext, MethodExecutionError, MethodResult
-    from app.task_engine.parser import parse_definition
-    from app.task_engine.schema import validate_schema
-
     task_service = engine.task_service
     tv = task_service.get_version_row(task_id, version)
     if tv is None:
         raise EngineError(TASK_VERSION_NOT_FOUND, f"Task version not found: {task_id}@{version}",
                           details=[{"task_id": task_id, "version": version}])
     definition = json_loads(tv["definition_json"], {})
+    return run_method_test(engine, definition, node_id, body, actor=actor, request_id=request_id)
+
+
+def run_method_test(engine: Any, definition: dict, node_id: str, body: dict, *,
+                           actor: str, request_id: Optional[str], unsaved: bool = False,
+                           sample_instant: Optional[float] = None) -> dict:
+    """Shared synchronous method test for a stored or draft-validated definition."""
+    task_id, version = definition["task_id"], definition["version"]
+    from app.core.errors import METHOD_DISABLED, METHOD_VERSION_NOT_FOUND
+    from app.methods.base import MethodBusinessError, MethodContext, MethodExecutionError, MethodResult
+    from app.task_engine.parser import parse_definition
+    from app.task_engine.schema import validate_schema
+
     defn = parse_definition(definition)
     node = defn.nodes.get(node_id)
     if node is None:
@@ -308,6 +316,8 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
     context = body.get("context", {})
     inputs = body.get("inputs", cfg.get("inputs", {}))
     roots = ("input", "nodes", "loop", "subflow", "parallel")
+    if sample_instant is not None:
+        roots = (*roots, "run")
     if not isinstance(context, dict) or any(
         key not in roots or not isinstance(value, dict) for key, value in context.items()
     ):
@@ -317,8 +327,36 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
     errors = validate_value_refs(inputs)
     if errors:
         raise EngineError(INVALID_REQUEST, errors[0][2], details=[{"field": errors[0][0]}])
+    root = ({key: context.get(key, {}) for key in roots} if sample_instant is None
+            else {"input": {}, "nodes": {}, **context})
+    dc1 = (defn.settings or {}).get("expression_language") == "dc1"
+    if dc1:
+        import time as _time
+        from app.functions.language import Evaluation, check_materialized
+        from app.functions.registry import bind, outside_transaction
+
+        class _NodeTestHost:
+            def __init__(self, registry):
+                self.registry = registry
+
+            @outside_transaction
+            def resolve(self, payload, refs):
+                return resolve_value(payload, refs)
+
+        with engine.db.read() as conn:
+            bindings = {f["function_id"]: f for f in bind(conn, definition)}
+        instant = sample_instant if sample_instant is not None else _time.time()
+        root.update({
+            "_dc1": Evaluation({**defn.settings, "_bindings": bindings}, instant),
+            "instant": instant,
+        })
+        resolve_inputs = _NodeTestHost(engine.registry).resolve
+    else:
+        resolve_inputs = resolve_value
     try:
-        selected = resolve_value(inputs, {key: context.get(key, {}) for key in roots})
+        selected = resolve_inputs(inputs, root)
+        if dc1:
+            check_materialized(inputs, selected)
         resolved_input, redaction, secret_refs = resolve_method_inputs(
             selected, engine.secret_service, engine.artifact_service)
     except (EngineError, MethodBusinessError) as exc:
@@ -423,7 +461,7 @@ def node_test(engine: Any, task_id: str, version: str, node_id: str, body: dict,
     duration_ms = int((_time.monotonic() - started) * 1000)
     try:
         with engine.db.transaction() as conn:
-            record_audit(conn, actor, request_id, "TASK_NODE_TEST", "task_version",
+            record_audit(conn, actor, request_id, "TASK_NODE_TEST", "unsaved_definition" if unsaved else "task_version",
                          f"{task_id}@{version}", version,
                          detail={"node_id": node_id, "status": result["status"], "duration_ms": duration_ms,
                                  "allow_side_effects": bool(body.get("allow_side_effects"))})

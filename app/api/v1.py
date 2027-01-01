@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from app.api.common import ok, parse_cursor, require_admin
 from app.api.middleware import get_actor, get_request_id
 from app.audit import list_audit
-from app.core.config import ENGINE_API_VERSION
+from app.api.discovery import instance_metadata
 from app.core.logging import get_logger
 from app.core.utils import now_ts, ts_to_iso
 
@@ -26,26 +26,9 @@ def _engine(request: Request) -> Any:
     return request.app.state.engine
 
 
-@router.get("/meta", tags=["meta"])
+@router.get("/meta", tags=["discovery"], summary="Discover instance features, node types and resource endpoints")
 async def get_meta(request: Request) -> Any:
-    engine = _engine(request)
-    s = engine.settings
-    return ok(
-        {
-            "api_version": "1",
-            "engine_version": getattr(engine, "engine_version", "current"),
-            "engine_api_version": ENGINE_API_VERSION,
-            "features": {
-                "secrets": True,
-                "node_logs": True,
-                "sse": True,
-                "signals": True,
-                "artifacts": True,
-                "notifications": True,
-                "metrics": bool(s.metrics_enabled),
-            },
-        }
-    )
+    return ok(instance_metadata(_engine(request).settings))
 
 
 @router.get("/audit", tags=["audit"])

@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import shutil
 import time
 import zipfile
 
@@ -292,13 +293,22 @@ def test_plugin_lifecycle_methods_registry_and_shorthand(client):
     assert ud["status"] == "uninstalled" and ud["install_path"] is None and ud["cold_path"]
     assert os.path.isdir(ud["cold_path"])
     assert all(m["registry_status"] == "disabled" for m in ud["methods"])
-    # uninstall idempotent; enable from uninstalled is rejected
+    # uninstall idempotent; enable from uninstalled restores files from cold storage
     assert client.post("/plugins/testkit/versions/1.0.0/uninstall").json()["data"]["status"] == "uninstalled"
-    bad = client.post("/plugins/testkit/versions/1.0.0/enable")
-    assert bad.status_code == 409 and bad.json()["error"]["code"] == "INVALID_STATE"
+    restored = client.post("/plugins/testkit/versions/1.0.0/enable")
+    assert restored.status_code == 200, restored.text
+    rd = restored.json()["data"]
+    assert rd["status"] == "enabled" and rd["install_path"] and os.path.isdir(rd["install_path"])
+    assert rd["cold_path"] is None and not os.path.exists(ud["cold_path"])
+    assert all(m["registry_status"] == "available" for m in rd["methods"])
+    assert client.get("/methods", params={"plugin_id": "testkit"}).json()["data"]["items"][0]["status"] == "available"
 
-    # delete via versioned endpoint physically removes cold files
-    cold = ud["cold_path"]
+    # uninstall again and delete via versioned endpoint physically removes cold files
+    un2 = client.post("/plugins/testkit/uninstall", params={"version": "1.0.0"})
+    assert un2.status_code == 200, un2.text
+    ud2 = un2.json()["data"]
+    assert ud2["status"] == "uninstalled" and ud2["cold_path"] and os.path.isdir(ud2["cold_path"])
+    cold = ud2["cold_path"]
     dele = client.delete("/plugins/testkit/versions/1.0.0")
     assert dele.status_code == 200 and dele.json()["data"]["deleted"] is True
     assert not os.path.exists(cold)
@@ -306,6 +316,39 @@ def test_plugin_lifecycle_methods_registry_and_shorthand(client):
     assert client.get("/plugins/testkit").status_code == 404
     assert client.get("/methods/testkit.echo").status_code == 404
     assert client.get("/methods").json()["data"]["total"] >= 6  # built-ins remain
+
+
+def test_enable_uninstalled_without_cold_backup_keeps_uninstalled_state(client):
+    assert upload_plugin(client, kit_zip()).status_code == 201
+    _enable(client)
+    un = client.post("/plugins/testkit/versions/1.0.0/uninstall")
+    assert un.status_code == 200, un.text
+    cold = un.json()["data"]["cold_path"]
+    assert cold and os.path.isdir(cold)
+    shutil.rmtree(cold)
+    r = client.post("/plugins/testkit/versions/1.0.0/enable")
+    assert r.status_code == 422 and r.json()["error"]["code"] == "PLUGIN_LOAD_FAILED"
+    detail = client.get("/plugins/testkit/versions/1.0.0").json()["data"]
+    assert detail["status"] == "uninstalled"
+    assert detail["install_path"] is None
+    assert all(m["registry_status"] == "disabled" for m in detail["methods"])
+
+
+def test_enable_restored_uninstalled_that_fails_to_load_marks_failed(client):
+    assert upload_plugin(client, kit_zip()).status_code == 201
+    _enable(client)
+    un = client.post("/plugins/testkit/versions/1.0.0/uninstall")
+    assert un.status_code == 200, un.text
+    cold = un.json()["data"]["cold_path"]
+    with open(os.path.join(cold, "methods", "echo.py"), "w", encoding="utf-8") as handle:
+        handle.write("raise RuntimeError('restored plugin boom')\n")
+    r = client.post("/plugins/testkit/versions/1.0.0/enable")
+    assert r.status_code == 422 and r.json()["error"]["code"] == "PLUGIN_LOAD_FAILED"
+    detail = client.get("/plugins/testkit/versions/1.0.0").json()["data"]
+    assert detail["status"] == "failed"
+    assert detail["install_path"] and os.path.isdir(detail["install_path"])
+    assert detail["cold_path"] is None
+    assert all(m["registry_status"] == "disabled" for m in detail["methods"])
 
 
 # ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ import zipfile
 from typing import Any, Iterable, Optional
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXAMPLES_DIR = os.path.join(BASE_DIR, "examples")
+EXAMPLES_DIR = os.path.join(BASE_DIR, "tests", "fixtures")
 
 TERMINAL_STATUSES = ("success", "failed", "cancelled", "interrupted")
 ACTIVE_STATUSES = ("pending", "running", "waiting", "cancelling")

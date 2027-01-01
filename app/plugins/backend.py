@@ -1,4 +1,4 @@
-"""Value contract shared by the worker and node debugger. Hosts never cross the wire."""
+"""Value contract shared by the worker and node test runner. Hosts never cross the wire."""
 from __future__ import annotations
 
 import asyncio

@@ -2,8 +2,9 @@
 
 State machine for plugin versions (spec 8.4 / 11.4):
     uploaded -> enabled -> disabled -> enabled
+    uninstalled -> enabled (restores files from the cold backup instead of uploading again)
     uploaded/enabled/disabled/failed -> failed (load failure)
-    enabled/disabled/uploaded/failed -> uninstalled -> deleted
+    enabled/disabled/uploaded/failed -> uninstalled -> enabled / deleted
 """
 from __future__ import annotations
 
@@ -551,21 +552,59 @@ class PluginManager:
             },
         )
 
+    def _restore_uninstalled_package(self, plugin_id: str, version: str, row: dict) -> str:
+        cold_path = self._resolve_version_dir(plugin_id, version, row.get("cold_path"), cold=True)
+        if not cold_path or not Path(cold_path).is_dir():
+            raise EngineError(
+                PLUGIN_LOAD_FAILED,
+                f"plugin {plugin_id}@{version} cold backup is missing from the plugin directory",
+                details=[{"plugin_id": plugin_id, "version": version}],
+            )
+        install_dir = self._canonical_install_dir(plugin_id, version)
+        now = now_ts()
+        with self.moves.writer(Path(cold_path), install_dir) as conn:
+            current = conn.execute(
+                text("SELECT status FROM plugin_versions WHERE plugin_id=:pid AND version=:ver"),
+                {"pid": plugin_id, "ver": version},
+            ).fetchone()
+            if current is None:
+                raise EngineError(PLUGIN_NOT_FOUND, f"plugin {plugin_id}@{version} not found",
+                                  details=[{"plugin_id": plugin_id, "version": version}])
+            if current._mapping["status"] != "uninstalled":
+                raise EngineError(
+                    INVALID_STATE,
+                    f"plugin version {plugin_id}@{version} in status '{current._mapping['status']}' cannot be restored",
+                    details=[{"plugin_id": plugin_id, "version": version, "status": current._mapping["status"]}],
+                )
+            conn.execute(
+                text("UPDATE plugin_versions SET status='uploaded', install_path=:install, cold_path=NULL,"
+                     " last_error=NULL, updated_at=:now WHERE plugin_id=:pid AND version=:ver"),
+                {"install": str(install_dir), "now": now, "pid": plugin_id, "ver": version},
+            )
+        logger.info("restored plugin %s@%s from cold backup", plugin_id, version)
+        return str(install_dir)
+
     def enable_plugin(self, plugin_id: str, version: str, *, actor="anonymous", request_id=None) -> dict:
         row = self._get_version_row(plugin_id, version)
         status = row["status"]
         if status == "enabled":
             return self.get_plugin_version(plugin_id, version)
-        if status not in ("uploaded", "disabled", "failed"):
+        if status not in ("uploaded", "disabled", "failed", "uninstalled"):
             raise EngineError(INVALID_STATE, f"plugin version {plugin_id}@{version} in status '{status}' cannot be enabled",
                               details=[{"plugin_id": plugin_id, "version": version, "status": status}])
         manifest = json_loads(row["manifest_json"], {}) or {}
-        install_path = self.resolve_install_path(plugin_id, version, row.get("install_path"))
+        if status == "uninstalled":
+            install_path = self._restore_uninstalled_package(plugin_id, version, row)
+            status = "uploaded"
+            row["install_path"] = install_path
+            row["cold_path"] = None
+        else:
+            install_path = self.resolve_install_path(plugin_id, version, row.get("install_path"))
         key = PluginKey(plugin_id, version)
         previous = self.backend.get_methods(key)
         try:
             if not install_path or not Path(install_path).is_dir():
-                raise EngineError(PLUGIN_LOAD_FAILED, "plugin files are missing from the plugin directory")
+                raise EngineError(PLUGIN_LOAD_FAILED, self._MISSING_FILES_ERROR)
             self.backend.load(PackageRef(key, install_path, manifest))
             manifest_keys = {(m["method_id"], m["version"]) for m in manifest.get("methods", [])}
             if {(m.ref.method_id, m.ref.method_version) for m in self.backend.get_methods(key)} != manifest_keys:

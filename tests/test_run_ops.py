@@ -87,3 +87,35 @@ def test_node_test(api):
     assert data["output"]["logged"] is True
     # unknown node -> 404
     assert client.post("/api/v1/tasks/node_test_task/versions/1.0.0/nodes/nope/test", json={}).status_code == 404
+
+
+def test_node_test_dc1_expressions(client):
+    inputs = {
+        "message": "${string.toUpperCase(input.name) + ':' + array.join(input.items, ',')}",
+        "data": {"first": "${input.items[0]}", "total": "${array.sum(input.nums)}"},
+    }
+    task = simple_log_task(
+        "node_dc1",
+        settings={"expression_language": "dc1", "expression_timezone": "UTC"},
+    )
+    task["nodes"][1]["config"]["inputs"] = inputs
+    publish(client, task)
+    url = "/api/v1/tasks/node_dc1/versions/1.0.0/nodes/log1/test"
+    r = client.post(url, json={
+        "inputs": inputs,
+        "context": {"input": {"name": "alice", "items": ["a", "b"], "nums": [1, 2, 3]}},
+    })
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["status"] == "success", data
+    assert data["output"]["message"] == "ALICE:a,b"
+    r = client.post(url, json={
+        "inputs": {"message": "${string.trim(input.text)}"},
+        "context": {"input": {"text": "  spaced  "}},
+    })
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["output"]["message"] == "spaced"
+    r = client.post(url, json={"inputs": inputs, "context": {}})
+    assert r.status_code == 200, r.text
+    data = r.json()["data"]
+    assert data["status"] == "failed" and data["error"]["code"] == "CONTEXT_REF_NOT_FOUND"

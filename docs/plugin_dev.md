@@ -8,8 +8,6 @@ The method receives a fresh MethodContext for each attempt. Keep inputs and outp
 
 Use context.idempotency_key for deduplication when configured. Check context.is_cancelled() or call context.raise_if_cancelled() during long operations. Give network calls their own deadlines. Timeout abandons the result and revokes host access. A synchronous Python thread can continue executing and external effects cannot be undone. A pinned version stays resident until the call returns. Disabled versions can still serve frozen Runs.
 
-
-
 A plugin is a **ZIP package** of trusted Python code uploaded to the engine and loaded in-process to register new execution methods (`method_id@version`) in the global method registry. This guide covers ZIP layout, `manifest.json`, the `MethodContext` host API, errors and retries, lifecycle, dependency protection, and the example plugin.
 
 Implementation: `app/plugins/{manifest,loader,manager}.py`, `app/methods/base.py`, `app/execution/builtin/worker.py`.
@@ -20,7 +18,7 @@ Implementation: `app/plugins/{manifest,loader,manager}.py`, `app/methods/base.py
 
 `manifest.json` must be at the **ZIP root** or inside a **single top-level directory** (for example the whole plugin directory packed as `inventory_plugin/...`). Internal modules use relative imports.
 
-Recommended layout (matching `examples/plugins/inventory_plugin/`):
+Recommended layout (matching `tests/fixtures/plugins/inventory_plugin/`):
 
 ```
 inventory_plugin/               <- upload this directory as a ZIP; either this folder or its contents may be the ZIP top level
@@ -112,7 +110,7 @@ Upload (`POST /plugins/upload`, `multipart/form-data` field `file`) validates in
 | `name` | No | String; defaults to `method_id` |
 | `description` | No | String; default `""` |
 | `entrypoint` | Yes | `^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*:[A-Za-z_][A-Za-z0-9_]*$`: package-relative module path + function name, e.g. `methods.query_inventory:execute` |
-| `input_schema` | No | JSON Schema subset object (see `docs/task_spec.md` §4); default `{}` (no validation) |
+| `input_schema` | No | JSON Schema subset object; default `{}` (no validation) |
 | `output_schema` | No | JSON Schema subset object; default `{}` (only requires JSON serializability) |
 | `timeout` | No | Positive seconds, default `30.0`; Task node `config.timeout` overrides |
 | `retry_policy` | No | `{max_attempts (integer >= 1, default 1), delay_seconds (>= 0, default 0)}`; Task node `config.retry` overrides (and supports `backoff`, `retry_on`) |
@@ -239,13 +237,13 @@ If `manifest.entrypoint` uses `"module:attr"` (e.g. `"registration:register"`), 
 
 Allowed transitions:
 - `upload` -> `uploaded`
-- `enable`: `uploaded` / `disabled` / `failed` -> `enabled` (`enabled` returns idempotently); other states (e.g. `uninstalled`) -> 409 `INVALID_STATE`
+- `enable`: `uploaded` / `disabled` / `failed` / `uninstalled` -> `enabled` (`enabled` returns idempotently). For `uninstalled`, the cold backup directory is atomically moved back to `<ENGINE_PLUGIN_DIR>/<plugin_id>/<version>` and the version is loaded again; other states -> 409 `INVALID_STATE`
 - `disable`: `enabled` -> `disabled` (`disabled` returns idempotently); other states -> 409 `INVALID_STATE` (`failed` cannot be disabled directly)
 - `uninstall`: `enabled` / `disabled` / `uploaded` / `failed` -> `uninstalled` (`uninstalled` idempotent); protected by active runs
 - `delete`: any state (protected by active runs and published/deprecated Task versions); removes the plugin's `method_registry` rows and `plugin_versions` record, removes the `plugins` record when no versions remain, and cleans install and cold directories
 
 Notes:
-- On `enable`, if `loaded.methods` differs from the manifest, files are missing, requirements are missing, or import/entrypoint fails -> status `failed`, `last_error` recorded, returns 422 `PLUGIN_LOAD_FAILED`. A `failed` version can be enabled again (e.g. after fixing environment dependencies); the same `plugin_id@version` cannot be uploaded twice—`delete` the version before uploading different contents.
+- On `enable`, if `loaded.methods` differs from the manifest, files are missing, requirements are missing, or import/entrypoint fails -> status `failed`, `last_error` recorded, returns 422 `PLUGIN_LOAD_FAILED`. A `failed` version can be enabled again (e.g. after fixing environment dependencies); the same `plugin_id@version` cannot be uploaded twice—`delete` the version before uploading different contents. Enabling an `uninstalled` version whose cold backup is missing keeps it in `uninstalled` and returns 422 `PLUGIN_LOAD_FAILED`; once restored, a load failure marks it `failed` with the files back in the install directory.
 - On `enable`, a method conflict with the registry -> status `failed`, `last_error` records the conflict, returns 409 `METHOD_CONFLICT`.
 - At engine startup (`Engine.startup()` -> `load_enabled_plugins()`): loads all `status='enabled'` versions, checking requirements and code; a single plugin failure only marks that version `failed` with `last_error` and **does not block startup**.
 - After `disable`: creating new runs for published Tasks fails because methods are unavailable (publish validation reports `TASK_VALIDATION_ERROR` with details `METHOD_DISABLED`; already published tasks return 409 `METHOD_DISABLED` for new runs); however **existing active/resumable runs** still complete via their frozen dependency snapshot.
@@ -260,7 +258,7 @@ Notes:
   - `uninstalled`: unavailable by default -> recovery marks runs `interrupted` (`FROZEN_PROVIDER_UNAVAILABLE`), `resume` returns 409 with the same code; only when `ENGINE_RELOAD_UNINSTALLED_FOR_RECOVERY=true` is the plugin reloaded from `cold_path`;
   - new runs accept only `available` and loaded methods; otherwise `METHOD_NOT_FOUND` / `METHOD_VERSION_NOT_FOUND` / `METHOD_DISABLED`.
 
-## 8. Example Plugin: `examples/plugins/inventory_plugin`
+## 8. Example Plugin: `tests/fixtures/plugins/inventory_plugin`
 
 | Method | side_effect | idempotency | retry_policy | Notes |
 | --- | --- | --- | --- | --- |
@@ -268,23 +266,16 @@ Notes:
 | `inventory.list@1.0.0` | `false` | `none` | `max_attempts=1` | Return every SKU with `quantity` and `available`, plus `total`, `available_count`, `out_of_stock_count`, `low_stock_count`, and `threshold`. Optional inputs `low_stock_only` and `threshold` (default 5) narrow the list to items with `quantity <= threshold` |
 | `inventory.update@1.0.0` | `true` | `client_key` | `max_attempts=2, delay_seconds=1` | Adjusts stock; caches applied results by `context.idempotency_key` (`APPLIED` cache) so one idempotency key applies only once; insufficient stock raises business error `INVENTORY_INSUFFICIENT_STOCK` |
 
-The example uses an in-process dict to simulate stock (`methods/_store.py`), for demonstration only. For manual testing, download the ready-to-upload ZIP from the debug console **Examples** page, or from the management API:
+The plugin simulates stock in memory. Run these commands from the repository root on a development instance.
 
 ```bash
-curl -s -o inventory_plugin.zip -H "Authorization: Bearer ${ENGINE_ADMIN_TOKEN:-}" \
-  http://127.0.0.1:8000/api/v1/examples/plugins/inventory/download
-curl -s -X POST http://127.0.0.1:8000/plugins/upload -F 'file=@inventory_plugin.zip'
-curl -s -X POST http://127.0.0.1:8000/plugins/inventory/versions/1.0.0/enable
-curl -s http://127.0.0.1:8000/plugins/inventory/versions/1.0.0
+(cd tests/fixtures/plugins && zip -r ../../../inventory_plugin.zip inventory_plugin -x '*__pycache__*' '*.pyc')
+curl -s -X POST http://127.0.0.1:8000/api/v1/plugins/upload -F 'file=@inventory_plugin.zip'
+curl -s -X POST http://127.0.0.1:8000/api/v1/plugins/inventory/versions/1.0.0/enable
+curl -s http://127.0.0.1:8000/api/v1/plugins/inventory/versions/1.0.0
 ```
 
-Alternatively package the directory locally:
-
-```bash
-cd examples/plugins && zip -r ../../inventory_plugin.zip inventory_plugin
-```
-
-The matching example Tasks are `examples/tasks/plugin/inventory_webhook.json` (with route `examples/routes/inventory_orders_webhook.json`), `examples/tasks/plugin/inventory_restock.json`, and `examples/tasks/plugin/inventory_low_stock_report.json` (`scripts/seed_examples.py` uploads, enables, imports, and publishes everything automatically).
+The matching inventory workflows live under `tests/fixtures/tasks/plugin/`.
 
 ## 9. Developer Checklist
 

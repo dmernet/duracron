@@ -11,8 +11,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENGINE_PORT=8000 \
     ENGINE_DATA_DIR=/app/data \
     ENGINE_PLUGIN_DIR=/app/plugins \
-    ENGINE_DEBUGGER_HOST=0.0.0.0 \
-    ENGINE_DEBUGGER_PORT=8080 \
     ENGINE_LOG_LEVEL=INFO
 
 WORKDIR /app
@@ -22,14 +20,12 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" -r requirements.txt
 
-# Application code, migrations, scripts, examples and docs.
+# Application code, migrations, scripts and docs.
 COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini ./
 COPY scripts ./scripts
-COPY examples ./examples
 COPY docs ./docs
-COPY tools/debugger ./tools/debugger
 COPY README.md ./
 
 # Non-root runtime user; /app/data (SQLite DBs) and /app/plugins (plugin ZIP installs) are volumes.
@@ -41,7 +37,7 @@ RUN groupadd --system duracron \
 
 USER duracron
 
-EXPOSE 8000 8080
+EXPOSE 8000
 VOLUME ["/app/data", "/app/plugins"]
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

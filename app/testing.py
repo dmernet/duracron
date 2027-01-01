@@ -1,4 +1,4 @@
-"""Test runner for the debug console (discovery, execution, and history)."""
+"""Test runner (discovery, execution, and history)."""
 from __future__ import annotations
 
 import os

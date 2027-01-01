@@ -247,6 +247,7 @@ class Settings:
 
     plugin_execution_backend: str = "inprocess"
     rate_limit_backend: str = "inmemory"
+    developer_tools: bool = True
 
     def validate_backends(self) -> None:
         for field, expected in (("plugin_execution_backend", "inprocess"), ("rate_limit_backend", "inmemory")):
@@ -387,6 +388,7 @@ class Settings:
             max_delay_seconds=_strict_int("ENGINE_MAX_DELAY_SECONDS", 2592000, 1, 31536000),
             default_signal_timeout_seconds=_strict_int("ENGINE_DEFAULT_SIGNAL_TIMEOUT_SECONDS", 86400, 1, 31536000),
             max_signal_timeout_seconds=_strict_int("ENGINE_MAX_SIGNAL_TIMEOUT_SECONDS", 2592000, 1, 31536000),
+            developer_tools=_strict_bool("ENGINE_DEVELOPER_TOOLS", True),
             metrics_enabled=_strict_bool("ENGINE_METRICS_ENABLED", True),
             metrics_public=_strict_bool("ENGINE_METRICS_PUBLIC", False),
             run_retention_days=_strict_int("ENGINE_RUN_RETENTION_DAYS", 0, 0),

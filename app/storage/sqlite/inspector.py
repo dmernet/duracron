@@ -208,6 +208,7 @@ def get_table(settings: Any, db: str, table: str, page: int, page_size: int) -> 
             "indexes": indexes,
             "rows": rows,
             "sql": meta["sql"],
+            "schema_revision": debug_editor.schema_revision(meta["sql"]),
         }
     except EngineError:
         raise

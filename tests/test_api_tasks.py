@@ -55,6 +55,8 @@ def test_openapi_document_contains_all_api_groups(client):
         "/routes", "/routes/{route_id}", "/schedules", "/schedules/{schedule_id}",
         "/webhooks/{route_path}", "/healthz", "/readyz",
     ]:
+        if not expected.startswith(("/webhooks", "/healthz", "/readyz")):
+            expected = "/api/v1" + expected
         assert expected in paths, f"missing OpenAPI path {expected}"
 
 

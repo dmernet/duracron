@@ -1,4 +1,4 @@
-"""Tests for the debug-console test runner."""
+"""Tests for the engine test runner."""
 from __future__ import annotations
 
 

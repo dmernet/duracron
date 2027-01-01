@@ -15,13 +15,12 @@ Existing deployments with separate database files can keep their current configu
 
 - **Task definitions and versions**: constrained JSON workflow graphs (`start`, `method`, `condition.if`, `condition.case`, `loop`, `parallel`, `parallel.join`, `subflow`, `response`, `end`), draft and publish validation, `draft -> published -> deprecated` state machine, immutable versions, export/import.
 - **Global method registry**: built-in methods `core.http_request`, `core.log`, `core.delay`, `core.json_transform`, `core.db_query`, `core.db_execute` (provider `core@1.0.0`), plus unified metadata for version, timeout, retry policy, idempotency, and side effects.
-- **Python plugins**: ZIP upload safety checks (path traversal, symlinks, duplicate entries, archive bombs), manifest validation and `engine_api_version` compatibility, dynamic package loading, `uploaded -> enabled <-> disabled`, `failed`, `uninstalled`, deletion, dependency protection for referenced tasks and active/resumable runs, and provider snapshot freezing when a run is created.
+- **Python plugins**: ZIP upload safety checks (path traversal, symlinks, duplicate entries, archive bombs), manifest validation and `engine_api_version` compatibility, dynamic package loading, `uploaded -> enabled <-> disabled`, `failed`, `uninstalled` (cold backup, restorable by enable), deletion, dependency protection for referenced tasks and active/resumable runs, and provider snapshot freezing when a run is created.
 - **Durable execution**: persisted `runs`, `node_executions`, `execution_jobs`, `execution_checkpoints`, and `execution_events`. Node results, checkpoints, follow-up jobs, run status, response commits, events, and idempotency keys commit atomically in one SQLite transaction; `lease_version` acts as a fencing token that rejects late submissions from stale workers.
 - **Recovery and fault tolerance**: at-least-once execution; lease expiry recovery; startup and periodic recovery; explicit-confirmation `resume` for `SIDE_EFFECT_UNCONFIRMED`; `RUN_TIMEOUT`; cooperative cancellation with recursive subflow cancellation; failure matrix and retry policies (`execution_error` / `timeout` are retryable, `business_error` is never retried).
 - **Webhook routes decoupled from responses**: route `input_mapping` (`$request.*`), Response nodes that commit an HTTP response early while the run continues in the background, at most one response per HTTP request, default success/error/timeout responses, `Idempotency-Key` replay and conflict detection.
 - **Cron schedules**: 5-field cron expressions with IANA timezones (bundled `tzdata`), `misfire_policy: skip | run_once`, `overlap_policy: skip | allow`, and idempotency key `<schedule_id>:<int(fire_ts)>`.
-- **Engineering**: Alembic migrations, unified API envelope and error codes, admin bearer token authentication, optional CORS (`ENGINE_CORS_ORIGINS`), OpenAPI documentation (`/docs`, `/openapi.json`), non-root Dockerfile with health check and startup migrations, example plugin/tasks/route/schedule, and an automated test suite.
-- **Debug console**: `tools/debugger/` is a static browser console bundled into the Docker image and served by the container on port `8080` through a same-origin API proxy (no CORS setup needed). Connect to the engine to watch the live execution queue and event logs, run/edit tasks, download bundled example plugin ZIPs and example Tasks from the **Examples** page, manage plugins, test webhooks, call arbitrary APIs, and inspect SQLite databases (read-only by default; `ENGINE_DEBUG_DB_API=true`). Do not publish port `8080` in production, or disable it with `ENGINE_DEBUGGER_ENABLED=false`. See `tools/debugger/README.md`.
+- **Engineering**: Alembic migrations, unified API envelope and error codes, admin bearer token authentication, optional CORS (`ENGINE_CORS_ORIGINS`), OpenAPI documentation (`/docs`, `/openapi.json`), non-root Dockerfile with health check and startup migrations, and an automated test suite.
 
 ## Project Layout
 
@@ -39,13 +38,11 @@ app/
   runs/                  RunService (creation, dependency snapshots, queries, cancel, resume)
   routes/                RouteService (CRUD, webhook matching, input mapping)
   scheduler/             ScheduleService (CRUD, tick, misfire/overlap policies)
-  api/                   Management API, debug DB API, examples catalog API, webhook endpoints, envelope and error handlers
+  api/                   Management, debug DB and webhook endpoints
 alembic/                 Alembic environment and migrations through 0008_package_moves
-examples/                Example plugins (inventory, data, comms), Tasks, route, and schedule
-scripts/                 entrypoint.sh (migrations + uvicorn + debug console), debugger_server.py, seed_examples.py
-tools/debugger/          Static debug console (bundled into the image; served on container port 8080)
+scripts/                 Container entrypoint and maintenance utilities
 tests/                   pytest suite
-docs/                    Architecture, API, task specification, plugin development, deployment
+docs/                    Architecture, API, plugin development, deployment
 Dockerfile / .dockerignore / requirements*.txt / pytest.ini / alembic.ini
 ```
 
@@ -59,7 +56,6 @@ docker build -t duracron .
 docker run -d --name duracron \
   -p 8000:8000 \
   -e ENGINE_ADMIN_TOKEN=change-me \
-  -e ENGINE_SEED_EXAMPLES=true \
   -v duracron_data:/app/data \
   -v duracron_plugins:/app/plugins \
   duracron
@@ -67,53 +63,38 @@ docker run -d --name duracron \
 
 Open `http://127.0.0.1:8000/docs` for the interactive OpenAPI documentation.
 
-Smoke test:
+### Local development (live code mount)
 
-```bash
-# Run the built-in example task
-curl -s -X POST http://127.0.0.1:8000/tasks/simple_echo/versions/1.0.0/run \
-  -H 'Content-Type: application/json' -d '{"input":{"message":"hi"}}'
-
-# Trigger the example webhook (inventory plugin: Response node returns early; inventory update continues in the background)
-curl -s -X POST http://127.0.0.1:8000/webhooks/inventory/orders \
-  -H 'Content-Type: application/json' -d '{"sku":"SKU-001","delta":-1}'
-```
-
-If `ENGINE_ADMIN_TOKEN` is configured, management APIs require `Authorization: Bearer <token>`; webhook endpoints do not.
-
-- `scripts/entrypoint.sh` runs `alembic upgrade head`, idempotently seeds example data before starting when `ENGINE_SEED_EXAMPLES=true`, then starts a single uvicorn worker for `app.main:app` (`ENGINE_RUN_MIGRATIONS=false` disables auto-migration).
-- If `scripts/seed_examples.py` is run with `docker exec` after the server has started, restart the container so enabled plugins are loaded; using `-e ENGINE_SEED_EXAMPLES=true` avoids this.
-- The container runs as the non-root user `duracron`; `/app/data` (`engine.db`, `business.db`, `secret.key`, `artifacts/`, `work/`) and `/app/plugins` (plugin installs and cold backups) are declared volumes. Use named volumes (recommended, Docker initializes ownership) or host bind mounts owned by the container user (`uid`/`gid` from `docker run --rm --entrypoint id duracron`). Never mount the same SQLite data directory into multiple containers.
-- `HEALTHCHECK` calls `/healthz`; `/readyz` checks the database, plugin directory, and worker pool.
-- When Docker Hub or PyPI is unreachable, pre-pull and tag `python:3.13-slim`, then build with `--pull=false --build-arg PIP_INDEX_URL=<mirror>`; see `docs/deployment.md`.
-- Verified on Docker 29.9.2: image build, automatic migrations, `HEALTHCHECK` becoming `healthy`, example seeding, runs/webhooks/idempotency, plugin reload after restart, and data persistence.
-
-See `docs/deployment.md` for configuration, migrations, backups, tuning, and limitations.
-
-## Debug Console (Port 8080)
-
-The debug console is bundled into the image and started by the container entrypoint on port `8080` (`ENGINE_DEBUGGER_ENABLED=true` by default). Publish that port only for local debugging:
+Mount the source tree for local development. Restart the container to load changes.
 
 ```bash
 docker run -d --name duracron \
   -p 8000:8000 \
-  -p 8080:8080 \
-  -e ENGINE_ADMIN_TOKEN=change-me \
-  -e ENGINE_SEED_EXAMPLES=true \
+  -v "$PWD":/app \
   -v duracron_data:/app/data \
   -v duracron_plugins:/app/plugins \
   duracron
 ```
 
-Open `http://localhost:8080/` and click Test Connection; the default instance URL is the page origin because port `8080` serves the static files and proxies API requests to the engine on port `8000` (same-origin, no CORS configuration required).
+Rebuild only when `requirements.txt`, `Dockerfile`, or `alembic/` dependencies change. In this mode also enable the debug DB pages with `-e ENGINE_DEBUG_DB_API=true` (optionally `ENGINE_DEBUG_DB_WRITE=true`).
 
-- **Production**: do not publish port `8080` (or set `ENGINE_DEBUGGER_ENABLED=false`). Port `8080` proxies the same API as port `8000` (still protected by `ENGINE_ADMIN_TOKEN` for management routes), so treat it as equally sensitive. Publishing only `-p 8000:8000` leaves the console unreachable from outside the container.
-- Standalone mode still works by opening `tools/debugger/index.html` from `file://`; that origin is `null` and requires `ENGINE_CORS_ORIGINS='null'` or `*` on the engine (local debugging only).
-- The console provides connection testing and health status, a **live execution queue** (pending/running/waiting/cancelling with current node and progress), **Run details** (node executions, event log filter, input/output, dependency snapshot, raw JSON, cancel/resume), a task JSON editor and block Task Builder, an **Examples** page for downloading example plugin ZIPs and example Tasks, method/plugin/route/schedule management, webhook debugging (early response and linked run), a generic API console, and a bottom **request log** with request/response details.
+Check the running instance with `curl -fsS http://127.0.0.1:8000/healthz`.
 
-To inspect SQLite databases (`engine.db` / `business.db` tables, schema, and read-only SQL), start the engine with `ENGINE_DEBUG_DB_API=true` (disabled by default; still protected by the admin token; read-only SQL only, optional business-table editing with `ENGINE_DEBUG_DB_WRITE=true`).
+If `ENGINE_ADMIN_TOKEN` is configured, management APIs require `Authorization: Bearer <token>`; webhook endpoints do not.
 
-See `tools/debugger/README.md` for full usage, feature list, and troubleshooting.
+- The entrypoint applies migrations unless `ENGINE_RUN_MIGRATIONS=false`, then starts one uvicorn worker.
+
+- The container runs as the non-root user `duracron`; `/app/data` (`engine.db`, `business.db`, `secret.key`, `artifacts/`, `work/`) and `/app/plugins` (plugin installs and cold backups) are declared volumes. Use named volumes (recommended, Docker initializes ownership) or host bind mounts owned by the container user (`uid`/`gid` from `docker run --rm --entrypoint id duracron`). Never mount the same SQLite data directory into multiple containers.
+- `HEALTHCHECK` calls `/healthz`; `/readyz` checks the database, plugin directory, and worker pool.
+- When Docker Hub or PyPI is unreachable, pre-pull and tag `python:3.13-slim`, then build with `--pull=false --build-arg PIP_INDEX_URL=<mirror>`; see `docs/deployment.md`.
+
+See `docs/deployment.md` for configuration, migrations, backups, tuning, and limitations.
+
+## Service discovery
+
+Start at [GET /](http://localhost:8000/) for the software version and links. Read [instance metadata](http://localhost:8000/api/v1/meta) for enabled features, trigger types, node types and resource URLs. Use [Swagger UI](http://localhost:8000/docs) to try requests, [ReDoc](http://localhost:8000/redoc) to browse operations, or [OpenAPI](http://localhost:8000/openapi.json) to generate a client.
+
+The software version comes from `app.__version__`. Development builds use `0.0.0.dev0` until a release version is assigned. The HTTP API major version and plugin compatibility version are independent.
 
 ## Environment Variables
 
@@ -140,20 +121,11 @@ Full list and defaults: `docs/deployment.md`. Core variables:
 | `ENGINE_MAX_LOOP_ITERATIONS` | `1000` | DuraCron-level loop iteration limit |
 | `ENGINE_MAX_SUBFLOW_DEPTH` | `10` | Maximum subflow nesting depth |
 | `ENGINE_RELOAD_UNINSTALLED_FOR_RECOVERY` | `false` | Allow loading uninstalled plugins from cold backups to recover frozen runs |
-| `ENGINE_CORS_ORIGINS` | Empty (disabled) | Comma-separated allowed origins or `*` (e.g. `null,http://localhost:5173`); enables CORS on the API for the static debug console |
-| `ENGINE_DEBUG_DB_API` | `false` | Enable database viewer endpoints `/debug/db/*` for the debug console Database page; still protected by the admin token, read-only SQL only |
+| `ENGINE_CORS_ORIGINS` | Empty (disabled) | Comma-separated allowed origins or `*` (e.g. `null,http://localhost:5173`); enables CORS on the API |
+| `ENGINE_DEBUG_DB_API` | `false` | Enable database viewer endpoints `/debug/db/*`; still protected by the admin token, read-only SQL only |
 | `ENGINE_DEBUG_DB_WRITE` | `false` | With `ENGINE_DEBUG_DB_API=true`, also allow creating tables/columns and inserting/editing rows in `business.db` (never `engine.db`) |
-| `ENGINE_DEBUGGER_ENABLED` | `true` | Container entrypoint only: start the bundled debug console static server and API proxy |
-| `ENGINE_DEBUGGER_HOST` / `ENGINE_DEBUGGER_PORT` | `0.0.0.0` / `8080` | Debug console listen address and port inside the container (publish with `-p 8080:8080` only for debugging) |
-| `ENGINE_RUN_MIGRATIONS` / `ENGINE_SEED_EXAMPLES` | `true` / `false` | Container entrypoint only: run migrations / idempotently seed examples before startup |
+| `ENGINE_RUN_MIGRATIONS` | `true` | Run migrations before startup |
 | `ENGINE_LOG_LEVEL` | `INFO` | Log level |
-
-## Examples
-
-- `examples/plugins/inventory_plugin/`: complete uploadable plugin (`inventory.query`, `inventory.list`, `inventory.update`) demonstrating `side_effect`, `client_key` idempotency, retry policy, low-stock filtering, and business errors. Download the ready-to-upload ZIP from the debug console **Examples** page or `GET /api/v1/examples/plugins/inventory/download`.
-- `examples/tasks/*.json`: `simple_echo`, `if_case_routing`, `loop_items`, `parallel_fanout`, `subflow_child`/`subflow_parent`, `scheduled_report`, `step_data_passing`, and `plugin/inventory_webhook`, `plugin/inventory_restock`, `plugin/inventory_low_stock_report`.
-- `examples/routes/inventory_orders_webhook.json`: `POST /webhooks/inventory/orders`.
-- `examples/schedules/scheduled_report_every_5m.json`: report task scheduled every 5 minutes.
 
 ## Tests
 
@@ -167,8 +139,7 @@ Coverage includes API contracts and authentication, Task draft/publish validatio
 
 - `docs/architecture.md`: module boundaries, data model, execution and commit semantics, recovery/cancellation/retry matrices, frozen providers.
 - `docs/api.md`: unified envelope, authentication, pagination, endpoint reference, error codes (including core extensions), webhook/response/idempotency rules, optional debug DB API.
-- `docs/task_spec.md`: Task definition structure, node types and ports, expressions, validation rules, examples.
-- `docs/plugin_dev.md`: plugin ZIP layout, manifest, host API, lifecycle, and dependency rules.
+- `docs/developer-tools.md`: Optional authoring and diagnostic endpoints.
 - `docs/deployment.md`: environment variables, Docker, volumes, migrations, health checks, backups, tuning, limitations.
 - `docs/response_kit_walkthrough.md`: response kit examples and workflow walkthrough.
 - `docs/plugin_dev.md`: plugin ZIP layout, manifest, host API, lifecycle, and dependency rules.

@@ -16,3 +16,14 @@ __pycache__/
 *.sqlite*
 *.log
 .coverage
+
+# Local workspace state and generated reports
+/.workbuddy/
+/.idea/
+/.vscode/*.local.json
+/.coverage.*
+/htmlcov/
+/coverage.xml
+/build/
+/dist/
+*.egg-info/

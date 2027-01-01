@@ -278,3 +278,213 @@ def test_business_edit_roundtrip(settings_factory):
         assert edit("update", values={"qty": None}, **browse()["edits"][0]).status_code == 200
         assert browse()["rows"] == [[1, "", None]]
         assert c.post("/debug/db/query", json={"db": "business", "sql": "DELETE FROM items"}).status_code != 200
+
+
+def _business_client(settings_factory, **overrides):
+    return _client(settings_factory, debug_db_api=True, debug_db_write=True, **overrides)
+
+
+def _raw_sql(c: TestClient, *statements):
+    path = Path(c.app.state.engine.settings.business_db_path)
+    conn = sqlite3.connect(str(path))
+    for statement in statements:
+        conn.execute(statement)
+    conn.commit()
+    conn.close()
+
+
+def test_business_rest_permissions(settings_factory):
+    with _client(settings_factory, debug_db_api=True) as c:
+        r = c.post("/debug/db/business/tables", json={"name": "t", "columns": []})
+        assert r.status_code == 403 and r.json()["error"]["code"] == "DEBUG_DB_API_DISABLED"
+    with _business_client(settings_factory, admin_token="secret") as c:
+        assert c.post("/debug/db/business/tables", json={"name": "t", "columns": []}).status_code == 401
+        c.headers["Authorization"] = "Bearer secret"
+        assert c.post("/debug/db/business/tables", json={"name": "t", "columns": []}).status_code == 200
+
+
+def test_business_rest_table_column_row_crud(settings_factory):
+    with _business_client(settings_factory) as c:
+        base = "/debug/db/business/tables"
+        r = c.post(base, json={
+            "name": "items",
+            "columns": [
+                {"name": "name", "type": "TEXT", "notnull": True, "default": ""},
+                {"name": "qty", "type": "INTEGER"},
+            ],
+        })
+        assert r.status_code == 200, r.text
+        created = r.json()["data"]
+        assert created["table"] == "items" and created["columns"] == ["name", "qty"]
+        assert created["schema_revision"]
+
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        assert table["schema_revision"] == created["schema_revision"]
+        assert table["rows"] == []
+        assert [col["name"] for col in table["columns"]] == ["id", "name", "qty"]
+        rev = table["schema_revision"]
+
+        first = c.post(f"{base}/items/rows", json={"values": {"name": "a", "qty": 1}})
+        assert first.status_code == 200, first.text
+        first = first.json()["data"]
+        assert first["row_id"] == "1" and first["revision"]
+        second = c.post(f"{base}/items/rows", json={"values": {"name": "b", "qty": 2}}).json()["data"]
+        assert second["row_id"] == "2"
+
+        stale = c.patch(f"{base}/items/rows/1", json={"values": {"qty": 5}, "revision": "old"})
+        assert stale.status_code == 409 and stale.json()["error"]["code"] == "REVISION_CONFLICT"
+        updated = c.patch(f"{base}/items/rows/1", json={"values": {"qty": 5}, "revision": first["revision"]})
+        assert updated.status_code == 200, updated.text
+        updated = updated.json()["data"]
+        assert c.get("/debug/db/tables/items?db=business").json()["data"]["rows"] == [
+            [1, "a", 5], [2, "b", 2]]
+        assert c.patch(f"{base}/items/rows/1", json={"values": {"id": 9}, "revision": updated["revision"]}).status_code == 400
+
+        # The legacy row token also invalidates after schema changes.
+        c.post(f"{base}/items/columns", json={
+            "column": {"name": "note", "type": "TEXT"}, "schema_revision": rev})
+        renamed = c.patch(f"{base}/items/columns/note", json={"name": "memo", "schema_revision": rev})
+        assert renamed.status_code == 409 and renamed.json()["error"]["code"] == "REVISION_CONFLICT"
+
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        rev = table["schema_revision"]
+        assert any(col["name"] == "note" for col in table["columns"])
+
+        assert c.post(f"{base}/items/rows", json={"values": {"name": "c"}}).status_code == 200
+        row3 = c.get("/debug/db/tables/items?db=business").json()["data"]["edits"][2]
+        bad_delete = c.request("DELETE", f"{base}/items/rows/3", params={"revision": "stale"})
+        assert bad_delete.status_code == 409
+        assert c.request("DELETE", f"{base}/items/rows/3", params={"revision": row3["revision"]}).json()["data"]["deleted"] == 1
+
+        # Column add / rename / alter / drop, preserving rowid and indexes.
+        _raw_sql(c, "CREATE INDEX idx_items_qty ON items(qty)")
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        rev = table["schema_revision"]
+        add = c.post(f"{base}/items/columns", json={
+            "column": {"name": "opt", "type": "TEXT"}, "schema_revision": rev})
+        assert add.status_code == 200, add.text
+        rev = add.json()["data"]["schema_revision"]
+
+        rename = c.patch(f"{base}/items/columns/note", json={"name": "memo", "schema_revision": rev})
+        assert rename.status_code == 200, rename.text
+        rev = rename.json()["data"]["schema_revision"]
+
+        alter = c.patch(f"{base}/items/columns/qty", json={
+            "type": "REAL", "notnull": True, "default": 0, "schema_revision": rev})
+        assert alter.status_code == 200, alter.text
+        rev = alter.json()["data"]["schema_revision"]
+        assert alter.json()["data"]["column"] == "qty"
+
+        alter2 = c.patch(f"{base}/items/columns/memo", json={
+            "name": "note2", "type": "TEXT", "default": "n/a", "schema_revision": rev})
+        assert alter2.status_code == 200, alter2.text
+        rev = alter2.json()["data"]["schema_revision"]
+
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        cols = {col["name"]: col for col in table["columns"]}
+        assert cols["qty"]["type"] == "REAL" and cols["qty"]["notnull"] is True
+        assert cols["qty"]["default"] == "0"
+        assert "note2" in cols and "note" not in cols and "memo" not in cols
+        assert cols["note2"]["default"] == "'n/a'"
+        assert table["rows"][0] == [1, "a", 5.0, None, None]
+        assert c.get("/debug/db/tables/items?db=business").json()["data"]["edits"][0]["row_id"] == "1"
+
+        dumped = sqlite3.connect(str(Path(c.app.state.engine.settings.business_db_path)))
+        rowids = [r[0] for r in dumped.execute("SELECT rowid FROM items ORDER BY rowid")]
+        indexes = [r[0] for r in dumped.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='items'")]
+        dumped.close()
+        assert rowids == [1, 2] and "idx_items_qty" in indexes
+
+        inserted = c.post(f"{base}/items/rows", json={"values": {"name": "default-qty"}})
+        assert inserted.status_code == 200, inserted.text
+        assert inserted.json()["data"]["row_id"] == "3"
+
+        # NOT NULL tightening against existing NULL values is rejected.
+        row = c.get("/debug/db/tables/items?db=business").json()["data"]
+        tighten = c.patch(f"{base}/items/columns/opt", json={"notnull": True, "schema_revision": row["schema_revision"]})
+        assert tighten.status_code == 400 and "NULL" in tighten.json()["error"]["message"]
+
+        drop_col = c.request("DELETE", f"{base}/items/columns/note2",
+                             params={"schema_revision": row["schema_revision"]})
+        assert drop_col.status_code == 200, drop_col.text
+        rev = drop_col.json()["data"]["schema_revision"]
+        assert "note2" not in [col["name"] for col in c.get("/debug/db/tables/items?db=business").json()["data"]["columns"]]
+
+        # Batch delete requires every revision to match.
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        edits = table["edits"]
+        batch_bad = c.post(f"{base}/items/rows/delete", json={"rows": [
+            {"row_id": edits[0]["row_id"], "revision": edits[0]["revision"]},
+            {"row_id": edits[1]["row_id"], "revision": "stale"},
+        ]})
+        assert batch_bad.status_code == 409
+        assert len(c.get("/debug/db/tables/items?db=business").json()["data"]["rows"]) == len(edits)
+        batch_ok = c.post(f"{base}/items/rows/delete", json={"rows": [
+            {"row_id": edits[0]["row_id"], "revision": edits[0]["revision"]},
+        ]})
+        assert batch_ok.status_code == 200 and batch_ok.json()["data"]["deleted"] == 1
+
+        # Table rename and drop.
+        table = c.get("/debug/db/tables/items?db=business").json()["data"]
+        rename_table = c.patch(f"{base}/items", json={"name": "items2", "schema_revision": table["schema_revision"]})
+        assert rename_table.status_code == 200, rename_table.text
+        assert c.get("/debug/db/tables/items?db=business").status_code == 404
+        table2 = c.get("/debug/db/tables/items2?db=business")
+        assert table2.status_code == 200
+        dropped = c.request("DELETE", f"{base}/items2",
+                            params={"schema_revision": table2.json()["data"]["schema_revision"]})
+        assert dropped.status_code == 200 and dropped.json()["data"]["dropped"] is True
+        assert c.get("/debug/db/tables?db=business").json()["data"]["tables"] == []
+
+
+def test_business_rest_rejects_internal_and_unsupported_tables(settings_factory):
+    with _business_client(settings_factory) as c:
+        base = "/debug/db/business/tables"
+        _raw_sql(
+            c,
+            "CREATE TABLE stream_sessions (id INTEGER PRIMARY KEY, x TEXT)",
+            "CREATE TABLE tagged (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id))",
+            "CREATE TABLE plain (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER)",
+            "INSERT INTO plain (name, qty) VALUES ('a', 1), ('b', NULL)",
+        )
+        listed = {t["name"] for t in c.get("/debug/db/tables?db=business").json()["data"]["tables"]}
+        assert "stream_sessions" not in listed
+        assert {"tagged", "parent", "child", "plain"} <= listed
+        assert c.post(f"{base}/stream_sessions/rows", json={"values": {"x": "1"}}).status_code == 400
+        assert c.request("DELETE", f"{base}/stream_sessions", params={"schema_revision": "x"}).status_code == 400
+
+        plain = c.get("/debug/db/tables/plain?db=business").json()["data"]
+        rev = plain["schema_revision"]
+        assert c.patch(f"{base}/plain/columns/name", json={"type": "INTEGER", "schema_revision": rev}).status_code == 200
+
+        # set-up a fresh table for the rejection cases below
+        assert c.post(base, json={"name": "target", "columns": [{"name": "v", "type": "TEXT"}]}).status_code == 200
+        _raw_sql(c, "CREATE TABLE ref_target (id INTEGER PRIMARY KEY)",
+                 "CREATE TABLE ref_child (id INTEGER PRIMARY KEY, target_id INTEGER REFERENCES ref_target(id))")
+
+        for table, column, payload in [
+            ("tagged", "name", {"type": "INTEGER"}),
+            ("parent", "name", {"type": "INTEGER"}),
+            ("target", "v", {"type": "INTEGER"}),
+        ]:
+            data = c.get(f"/debug/db/tables/{table}?db=business").json()["data"]
+            body = {"schema_revision": data["schema_revision"], **payload}
+            r = c.patch(f"{base}/{table}/columns/{column}", json=body)
+            if table == "target":
+                # no index/FK/constraint: the alter succeeds
+                assert r.status_code == 200, r.text
+            else:
+                assert r.status_code == 400, (table, r.text)
+
+        ref = c.get("/debug/db/tables/ref_target?db=business").json()["data"]
+        blocked = c.patch(f"{base}/ref_target/columns/id", json={"type": "REAL", "schema_revision": ref["schema_revision"]})
+        assert blocked.status_code == 400
+        child = c.get("/debug/db/tables/child?db=business").json()["data"]
+        own_fk = c.patch(f"{base}/child/columns/parent_id", json={"type": "TEXT", "schema_revision": child["schema_revision"]})
+        assert own_fk.status_code == 400
+
+        plain = c.get("/debug/db/tables/plain?db=business").json()["data"]
+        tighten = c.patch(f"{base}/plain/columns/qty", json={"notnull": True, "schema_revision": plain["schema_revision"]})
+        assert tighten.status_code == 400 and "NULL" in tighten.json()["error"]["message"]
