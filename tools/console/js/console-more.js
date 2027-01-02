@@ -18,10 +18,6 @@ const TOOL_PAGES = {
   bundles: {"view": "bundles", "group": "Resources", "icon": "box", "title": "Bundles", "desc": "Preview and import tasks, routes and schedules supplied by plugins."},
   secrets: {"view": "secrets", "group": "Resources", "icon": "lock", "title": "Secrets", "desc": "Create, rotate and remove write-only secrets."},
   artifacts: {"view": "artifacts", "group": "Resources", "icon": "file", "title": "Artifacts", "desc": "Upload, download and remove binary files."},
-  tests: {"view": "tests", "group": "Development", "icon": "check", "title": "Tests", "desc": "Discover tests, run suites and review results."},
-  mcp: {"view": "mcp", "group": "Development", "icon": "mcp", "title": "MCP", "desc": "Connect coding agents: tools, permission profiles and setup snippets.", "native": true},
-  skills: {"view": "skills", "group": "Development", "icon": "book", "title": "Skills", "desc": "Agent skills for workflow authoring and plugin development: browse, preview and ZIP download.", "ext": true, "extLabel": "standalone", "href": "/skills/"},
-  "plugin-builder": {"view": "plugin-builder", "group": "Development", "icon": "wrench", "title": "Plugin Builder", "desc": "Author Python plugin packages in the standalone builder: manifest, methods, contracts and ZIP.", "ext": true, "extLabel": "standalone", "href": "/plugin-builder/"},
   tester: {"view": "tester", "group": "Development", "icon": "terminal", "title": "Request tester", "desc": "Send HTTP requests to the management API or webhook endpoints. History, quick presets, routes and linked runs.", "native": true},
   database: {"view": "database", "group": "Development", "icon": "db", "title": "Database", "desc": "Browse tables, run read-only SQL and edit business.db (write mode)."}
 };
@@ -60,10 +56,8 @@ const NATIVE_MORE_VIEWS = {
   bundles: (root) => renderBundlesView(root),
   secrets: (root) => renderSecretsView(root),
   artifacts: (root) => renderArtifactsView(root),
-  tests: (root) => renderTestsView(root),
   database: (root) => renderDatabaseView(root),
-  tester: (root) => renderTesterView(root),
-  mcp: (root) => renderMcpView(root)
+  tester: (root) => renderTesterView(root)
 };
 
 function renderMoreView(root, route) {

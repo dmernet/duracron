@@ -1,4 +1,7 @@
-/* DuraCron Documents — standalone reader for the repository docs/ directory. */
+/* DuraCron Documents — standalone reader for the repository docs/ directory.
+   Markdown is rendered by the bundled marked.js (vendor/marked.min.js); this
+   module post-processes the output (heading ids, TOC, copy buttons, link and
+   image path resolution) so docs/ files stay plain Markdown. */
 'use strict';
 
 const docsPageUI = { index: null, current: null, token: 0 };
@@ -37,181 +40,59 @@ function mdResolveImage(raw) {
   return '/documents/' + url.replace(/^\.\//, '');
 }
 
-function mdInline(raw) {
-  const escaped = docsEscape(raw);
-  const code = [];
-  let s = escaped.replace(/`([^`]+)`/g, (m, c) => {
-    code.push(c);
-    return '\u0000' + (code.length - 1) + '\u0000';
-  });
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (m, alt, src) =>
-    `<img class="md-img" src="${docsEscape(mdResolveImage(src))}" alt="${alt}" loading="lazy">`);
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (m, label, href) => {
-    const resolved = mdResolveHref(href);
-    const external = /^https?:\/\//i.test(resolved) || resolved.startsWith('//');
-    return `<a href="${resolved}"${external ? ' target="_blank" rel="noopener"' : ''}>${label}</a>`;
-  });
-  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/__([^_]+)__/g, '<strong>$1</strong>');
-  s = s.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
-  s = s.replace(/\u0000(\d+)\u0000/g, (m, n) => `<code>${code[Number(n)]}</code>`);
-  return s;
-}
-
-function mdSplitRow(line) {
-  let s = line.trim();
-  if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map(cell => cell.trim());
-}
-
-function mdIsTableSep(line) {
-  if (!line || line.indexOf('-') < 0) return false;
-  const cells = mdSplitRow(line);
-  return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell));
-}
-
-function mdTable(headerLine, bodyLines) {
-  const header = mdSplitRow(headerLine);
-  const body = bodyLines.map(mdSplitRow);
-  return `<div class="md-table-wrap"><table><thead><tr>${
-    header.map(cell => `<th>${mdInline(cell)}</th>`).join('')
-  }</tr></thead><tbody>${
-    body.map(row => `<tr>${header.map((_, i) => `<td>${mdInline(row[i] || '')}</td>`).join('')}</tr>`).join('')
-  }</tbody></table></div>`;
-}
-
-function mdList(lines, start) {
-  const first = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(lines[start]);
-  const baseIndent = first[1].length;
-  const ordered = /^\d+\.$/.test(first[2]);
-  const items = [];
-  let i = start;
-  while (i < lines.length) {
-    if (!lines[i].trim()) {
-      let j = i + 1;
-      while (j < lines.length && !lines[j].trim()) j++;
-      const next = j < lines.length ? /^(\s*)([-*+]|\d+\.)\s+/.exec(lines[j]) : null;
-      if (next && next[1].length >= baseIndent) { i = j; continue; }
-      break;
-    }
-    const m = /^(\s*)([-*+]|\d+\.)\s+(.*)$/.exec(lines[i]);
-    if (!m) break;
-    const indent = m[1].length;
-    if (indent < baseIndent) break;
-    if (indent > baseIndent) {
-      if (!items.length) break;
-      const sub = mdList(lines, i);
-      items[items.length - 1].children.push(sub.html);
-      i = sub.next;
-      continue;
-    }
-    if (items.length && ordered !== /^\d+\.$/.test(m[2])) break;
-    let content = m[3];
-    let j = i + 1;
-    while (j < lines.length) {
-      const line = lines[j];
-      if (!line.trim()) break;
-      if (/^(\s*)([-*+]|\d+\.)\s+/.test(line)) break;
-      const indentLen = line.match(/^\s*/)[0].length;
-      if (indentLen > baseIndent) { content += ' ' + line.trim(); j++; } else break;
-    }
-    items.push({ content, children: [] });
-    i = j;
-    while (i < lines.length) {
-      const nested = /^(\s*)([-*+]|\d+\.)\s+/.exec(lines[i]);
-      if (!nested || nested[1].length <= baseIndent) break;
-      const sub = mdList(lines, i);
-      items[items.length - 1].children.push(sub.html);
-      i = sub.next;
-    }
+function docsGetMarked() {
+  if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') return marked;
+  if (typeof require === 'function') {
+    try {
+      const mod = require('./vendor/marked.min.js');
+      const lib = mod && typeof mod.parse === 'function' ? mod : mod && mod.marked;
+      if (lib && typeof lib.parse === 'function') return lib;
+    } catch (err) { /* fall through */ }
   }
-  const tag = ordered ? 'ol' : 'ul';
-  return {
-    html: `<${tag}>${items.map(item => `<li>${mdInline(item.content)}${item.children.join('')}</li>`).join('')}</${tag}>`,
-    next: i,
-  };
+  return null;
+}
+
+function docsDecodeEntities(value) {
+  return String(value)
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&');
 }
 
 function mdRender(source) {
+  const lib = docsGetMarked();
+  if (!lib) throw new Error('marked.js is not available');
+  let html = lib.parse(String(source).replace(/\r\n?/g, '\n'), { gfm: true, breaks: false });
   const toc = [];
   const usedIds = new Set();
 
-  function uniqueId(text) {
-    const base = 'doc-' + docsSlug(text);
-    let id = base;
-    let n = 2;
-    while (usedIds.has(id)) id = base + '-' + (n++);
-    usedIds.add(id);
-    return id;
-  }
+  html = html
+    // Headings: add stable ids and collect the h2/h3 outline.
+    .replace(/<h([1-6])>([\s\S]*?)<\/h\1>/g, (m, level, inner) => {
+      const lv = Number(level);
+      const text = docsDecodeEntities(inner.replace(/<[^>]+>/g, ''));
+      const base = 'doc-' + docsSlug(text);
+      let id = base;
+      let n = 2;
+      while (usedIds.has(id)) id = base + '-' + (n++);
+      usedIds.add(id);
+      if (lv >= 2 && lv <= 3) toc.push({ level: lv, text, id });
+      return `<h${lv} id="${id}">${inner}</h${lv}>`;
+    })
+    // Fenced code blocks: attach a copy button.
+    .replace(/<pre><code([^>]*)>([\s\S]*?)<\/code><\/pre>/g,
+      (m, attrs, body) => `<div class="code-wrap"><button type="button" class="code-copy" aria-label="Copy code">Copy</button><pre class="doc-code"><code${attrs}>${body}</code></pre></div>`)
+    // Links: send .md links back into the reader, open external ones in a new tab.
+    .replace(/<a href="([^"]*)"([^>]*)>/g, (m, href, rest) => {
+      const resolved = mdResolveHref(docsDecodeEntities(href));
+      const external = /^https?:/i.test(resolved) || resolved.startsWith('//');
+      return `<a href="${docsEscape(resolved)}"${external ? ' target="_blank" rel="noopener"' : ''}${rest}>`;
+    })
+    // Images: resolve relative paths against /documents/.
+    .replace(/<img src="([^"]*)"([^>]*)>/g, (m, src, rest) =>
+      `<img src="${docsEscape(mdResolveImage(docsDecodeEntities(src)))}"${rest}>`);
 
-  function blocks(lines) {
-    const out = [];
-    let i = 0;
-    while (i < lines.length) {
-      const line = lines[i];
-      if (!line.trim()) { i++; continue; }
-      const fence = /^\s*```(.*)$/.exec(line);
-      if (fence) {
-        const code = [];
-        let j = i + 1;
-        while (j < lines.length && !/^\s*```\s*$/.test(lines[j])) { code.push(lines[j]); j++; }
-        i = j < lines.length ? j + 1 : j;
-        out.push(`<div class="code-wrap"><button type="button" class="code-copy" aria-label="Copy code">Copy</button><pre class="doc-code"><code>${docsEscape(code.join('\n'))}</code></pre></div>`);
-        continue;
-      }
-      const heading = /^(#{1,6})\s+(.*?)\s*$/.exec(line);
-      if (heading) {
-        const level = heading[1].length;
-        const text = heading[2];
-        const id = uniqueId(text);
-        if (level >= 2 && level <= 3) {
-          const label = text.replace(/`([^`]*)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1')
-            .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1');
-          toc.push({ level, text: label, id });
-        }
-        out.push(`<h${level} id="${id}">${mdInline(text)}</h${level}>`);
-        i++;
-        continue;
-      }
-      if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) { out.push('<hr>'); i++; continue; }
-      if (/^\s*>/.test(line)) {
-        const inner = [];
-        while (i < lines.length && /^\s*>/.test(lines[i])) {
-          inner.push(lines[i].replace(/^\s*>\s?/, ''));
-          i++;
-        }
-        out.push(`<blockquote>${blocks(inner)}</blockquote>`);
-        continue;
-      }
-      if (/^\s*\|/.test(line) && i + 1 < lines.length && mdIsTableSep(lines[i + 1])) {
-        const body = [];
-        let j = i + 2;
-        while (j < lines.length && /^\s*\|/.test(lines[j]) && lines[j].trim()) { body.push(lines[j]); j++; }
-        out.push(mdTable(line, body));
-        i = j;
-        continue;
-      }
-      if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
-        const list = mdList(lines, i);
-        out.push(list.html);
-        i = list.next;
-        continue;
-      }
-      const para = [line.trim()];
-      let j = i + 1;
-      while (j < lines.length && lines[j].trim() && !/^\s*(```|#{1,6}\s|>|([-*+]|\d+\.)\s+|\||(?:-{3,}|\*{3,}|_{3,})\s*$)/.test(lines[j])) {
-        para.push(lines[j].trim());
-        j++;
-      }
-      out.push(`<p>${mdInline(para.join(' '))}</p>`);
-      i = j;
-    }
-    return out.join('\n');
-  }
-
-  return { html: blocks(String(source).replace(/\r\n?/g, '\n').split('\n')), toc };
+  return { html, toc };
 }
 
 /* ------------------------------- page UI ------------------------------- */
@@ -220,6 +101,7 @@ function mdRender(source) {
 
   const side = () => document.getElementById('docSide');
   const main = () => document.getElementById('docMain');
+  const tocEl = () => document.getElementById('docToc');
 
   function requestedId() {
     return new URLSearchParams(location.search).get('doc') || '';
@@ -239,7 +121,30 @@ function mdRender(source) {
       }
       html += `<a href="/documents/?doc=${encodeURIComponent(d.id)}" data-doc="${docsEscape(d.id)}" class="${d.id === doc.id ? 'on' : ''}">${docsEscape(d.title)}</a>`;
     }
-    el.innerHTML = html + `<div class="toc-label" id="docsHeadLabel" hidden>On this page</div><div id="docsHeadings"></div>`;
+    el.innerHTML = html;
+  }
+
+  function renderToc(items) {
+    const aside = tocEl();
+    const headings = document.getElementById('docsHeadings');
+    const label = document.getElementById('docsHeadLabel');
+    if (!aside || !headings || !label) return;
+    headings.innerHTML = items.map(item =>
+      `<a href="#${item.id}" data-anchor="${item.id}" class="toc-h${item.level}">${docsEscape(item.text)}</a>`).join('');
+    label.hidden = !items.length;
+    aside.classList.toggle('hidden', !items.length);
+  }
+
+  function updateTocSpy() {
+    const links = document.querySelectorAll('#docsHeadings a[data-anchor]');
+    if (!links.length) return;
+    let currentId = links[0].getAttribute('data-anchor');
+    for (const a of links) {
+      const t = document.getElementById(a.getAttribute('data-anchor'));
+      if (t && t.getBoundingClientRect().top <= 96) currentId = a.getAttribute('data-anchor');
+      else break;
+    }
+    links.forEach(a => a.classList.toggle('on', a.getAttribute('data-anchor') === currentId));
   }
 
   async function selectDoc(id, push) {
@@ -264,16 +169,12 @@ function mdRender(source) {
       if (token !== docsPageUI.token) return;
       const rendered = mdRender(text);
       content.innerHTML = `<article class="md-body"><div class="md-doc">${rendered.html}</div></article>`;
-      const headings = document.getElementById('docsHeadings');
-      const label = document.getElementById('docsHeadLabel');
-      if (headings && label) {
-        headings.innerHTML = rendered.toc.map(item =>
-          `<a href="#${item.id}" data-anchor="${item.id}" class="toc-h${item.level}">${docsEscape(item.text)}</a>`).join('');
-        label.hidden = !rendered.toc.length;
-      }
+      renderToc(rendered.toc);
+      updateTocSpy();
       if (location.hash) {
         const target = document.getElementById(location.hash.slice(1));
         if (target) target.scrollIntoView({ block: 'start' });
+        else window.scrollTo(0, 0);
       } else {
         window.scrollTo(0, 0);
       }
@@ -283,21 +184,31 @@ function mdRender(source) {
     }
   }
 
+  function onNavClick(e) {
+    const anchor = e.target.closest('a[data-anchor]');
+    if (anchor) {
+      e.preventDefault();
+      const target = document.getElementById(anchor.getAttribute('data-anchor'));
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    const link = e.target.closest('a[data-doc]');
+    if (!link || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    selectDoc(link.getAttribute('data-doc'), true);
+  }
+
   function bindEvents() {
     const nav = side();
-    if (nav) nav.addEventListener('click', (e) => {
-      const anchor = e.target.closest('a[data-anchor]');
-      if (anchor) {
-        e.preventDefault();
-        const target = document.getElementById(anchor.getAttribute('data-anchor'));
-        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        return;
-      }
-      const link = e.target.closest('a[data-doc]');
-      if (!link || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-      e.preventDefault();
-      selectDoc(link.getAttribute('data-doc'), true);
-    });
+    if (nav) nav.addEventListener('click', onNavClick);
+    const tocAside = tocEl();
+    if (tocAside) tocAside.addEventListener('click', onNavClick);
+    let ticking = false;
+    window.addEventListener('scroll', () => {
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(() => { ticking = false; updateTocSpy(); });
+    }, { passive: true });
     const content = main();
     if (content) content.addEventListener('click', (e) => {
       const copyBtn = e.target.closest('.code-copy');

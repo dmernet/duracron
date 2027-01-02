@@ -25,6 +25,18 @@
       --mark-bg: #1e1e1c; --mark-fg: #efeee8; --mark-border: #3a3a36; --mark-accent: #e5683f;
     }
   }
+  :root[data-theme="light"] {
+    --bg: #f7f7f4; --panel: #ffffff; --line: #e4e4de; --ink: #1c1c1a; --ink-2: #55554f;
+    --ink-3: #8f8f86; --accent: #2b6cb0; --ok: #217a4b;
+    --mark-bg: #161614; --mark-fg: #f5f5f2; --mark-border: transparent; --mark-accent: #d9512b;
+    color-scheme: light;
+  }
+  :root[data-theme="dark"] {
+    --bg: #17181a; --panel: #1f2124; --line: #33363a; --ink: #e8e8e4; --ink-2: #a5a59d;
+    --ink-3: #6e6e66; --accent: #6ca0d8; --ok: #5cb982;
+    --mark-bg: #1e1e1c; --mark-fg: #efeee8; --mark-border: #3a3a36; --mark-accent: #e5683f;
+    color-scheme: dark;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     background: var(--bg); color: var(--ink); font-family: var(--font);
@@ -32,6 +44,13 @@
   }
   .wrap { width: 100%; max-width: 880px; }
   .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+  .top-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+  .top-actions button, .top-actions a {
+    width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid var(--line); background: var(--panel); color: var(--ink-2);
+    border-radius: 8px; cursor: pointer; text-decoration: none;
+  }
+  .top-actions button:hover, .top-actions a:hover { border-color: var(--ink-3); color: var(--ink); }
   .mark { width: 34px; height: 34px; border-radius: 8px; background: var(--mark-bg); box-shadow: inset 0 0 0 1px var(--mark-border); display: flex; align-items: center; justify-content: center; }
   .mark svg { display: block; }
   h1 { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
@@ -58,6 +77,12 @@
   <div class="brand">
     <div class="mark"><svg viewBox="0 0 32 32" width="20" height="20"><path d="M9 10.5 15 16l-6 5.5" fill="none" stroke="var(--mark-fg)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><rect x="17.5" y="19.3" width="6.5" height="2.4" rx="1.2" fill="var(--mark-accent)"/></svg></div>
     <h1>DuraCron Tools</h1>
+    <div class="top-actions">
+      <button id="themeBtn" type="button" title="Toggle light/dark theme" aria-label="Toggle theme"></button>
+      <a href="https://github.com/dmernet/duracron" target="_blank" rel="noopener" title="GitHub" aria-label="GitHub">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8z"/></svg>
+      </a>
+    </div>
   </div>
   <p class="sub">A management console, a debugging workbench, a plugin builder, documentation, agent skills and an MCP entry point for your DuraCron instance. All API traffic goes through the same-origin proxy on this port — point the console at <code style="font-family:var(--mono);font-size:12px">http://localhost:8080</code> and enter the admin token if one is configured.</p>
   <div class="grid">
@@ -134,8 +159,69 @@
   </div>
   <div class="foot">
     Engine API: <code>http://localhost:8000</code> (proxied here) · Health: <a href="/healthz"><code>/healthz</code></a> ·
-    OpenAPI: <a href="/docs"><code>/docs</code></a> · The engine does not need to run on the same host — change it via <code>ENGINE_DEBUGGER_BACKEND</code>.
+    OpenAPI: <a href="/docs"><code>/docs</code></a> · GitHub: <a href="https://github.com/dmernet/duracron">github.com/dmernet/duracron</a> ·
+    The engine does not need to run on the same host — change it via <code>ENGINE_DEBUGGER_BACKEND</code>.
   </div>
 </div>
+
+<button id="backTop" class="backtop" type="button" title="Back to top" aria-label="Back to top" tabindex="-1">
+  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+</button>
+<style>
+  .backtop {
+    position: fixed; right: 26px; bottom: 24px; z-index: 60;
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 34px; height: 34px;
+    border: 1px solid var(--line); border-radius: 9px;
+    background: var(--panel); color: var(--ink-2);
+    cursor: pointer; opacity: 0; pointer-events: none; transform: translateY(4px);
+    transition: opacity 0.15s ease, transform 0.15s ease;
+  }
+  .backtop.show { opacity: 1; pointer-events: auto; transform: none; }
+  @media (max-width: 860px) { .backtop { right: 14px; bottom: 16px; } }
+</style>
+<script>
+  (function () {
+    var btn = document.getElementById('backTop');
+    if (!btn) return;
+    function pageTop() { return window.pageYOffset || document.documentElement.scrollTop || 0; }
+    function update() { btn.classList.toggle('show', pageTop() > 320); }
+    document.addEventListener('scroll', update, { capture: true, passive: true });
+    window.addEventListener('resize', update, { passive: true });
+    btn.addEventListener('click', function () { window.scrollTo({ top: 0, behavior: 'smooth' }); });
+    update();
+  })();
+</script>
+<script>
+  (function () {
+    var btn = document.getElementById('themeBtn');
+    if (!btn) return;
+    var KEY = 'duracron_tools_theme';
+    var SUN = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M4.9 4.9l1.7 1.7M17.4 17.4l1.7 1.7M19.1 4.9l-1.7 1.7M6.6 17.4l-1.7 1.7"/></svg>';
+    var MOON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>';
+    function stored() { try { return localStorage.getItem(KEY); } catch (e) { return null; } }
+    function resolved() {
+      var v = stored();
+      if (v === 'dark' || v === 'light') return v;
+      try {
+        var s = JSON.parse(localStorage.getItem('duracron_console_v1') || '{}').theme;
+        if (s === 'dark' || s === 'light') return s;
+      } catch (e) { /* ignore */ }
+      return (window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    }
+    function apply() { var m = resolved(); document.documentElement.setAttribute('data-theme', m); btn.innerHTML = m === 'dark' ? SUN : MOON; }
+    apply();
+    btn.addEventListener('click', function () {
+      var next = resolved() === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem(KEY, next); } catch (e) { /* ignore */ }
+      apply();
+    });
+    if (window.matchMedia && !stored()) {
+      var mq = matchMedia('(prefers-color-scheme: dark)');
+      var onChange = function () { if (!stored()) apply(); };
+      if (mq.addEventListener) mq.addEventListener('change', onChange); else mq.addListener(onChange);
+    }
+  })();
+</script>
 </body>
 </html>

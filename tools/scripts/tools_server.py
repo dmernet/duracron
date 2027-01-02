@@ -68,8 +68,9 @@ DOC_ORDER = (
     "use_cases.md",
     "mechanics.md",
     "nodes.md",
-    "functions_expressions.md",
     "task_examples.md",
+    "functions_expressions.md",
+    "functions_reference.md",
     "architecture.md",
     "api.md",
     "plugin_dev.md",
@@ -87,8 +88,9 @@ DOC_GROUPS = {
     "use_cases.md": "Start here",
     "mechanics.md": "Core concepts",
     "nodes.md": "Core concepts",
-    "functions_expressions.md": "Core concepts",
     "task_examples.md": "Core concepts",
+    "functions_expressions.md": "Functions",
+    "functions_reference.md": "Functions",
     "architecture.md": "Reference",
     "api.md": "Reference",
     "plugin_dev.md": "Reference",
@@ -227,7 +229,7 @@ def make_handler(static_dir: Path, backend_host: str, backend_port: int, classic
     docs_root = (docs_dir if docs_dir is not None else DOCS_DIR).resolve()
     docs_allowed = {path.name for path in docs_root.iterdir() if not path.name.startswith(".")} if docs_root.is_dir() else set()
     documents_root = DOCUMENTS_DIR.resolve()
-    documents_allowed = {"index.html", "docs.css", "docs.js"}
+    documents_allowed = {"index.html", "docs.css", "docs.js", "vendor"}
     examples_root = EXAMPLES_PAGE_DIR.resolve()
     examples_data_root = EXAMPLES_DATA_DIR.resolve()
     mounts = _mounts(static_root, classic_root)
@@ -462,8 +464,8 @@ def make_handler(static_dir: Path, backend_host: str, backend_port: int, classic
                 else:
                     self._serve_static(target, head_only=self.command == "HEAD")
                 return True
-            if norm in ("/documents/docs.css", "/documents/docs.js"):
-                target = self._resolve_in(documents_root, norm.rsplit("/", 1)[-1], documents_allowed)
+            if norm in ("/documents/docs.css", "/documents/docs.js") or norm.startswith("/documents/vendor/"):
+                target = self._resolve_in(documents_root, norm[len("/documents/"):], documents_allowed)
                 if target is None:
                     self._send_json(404, {"error": "Documents asset is unavailable"})
                 else:

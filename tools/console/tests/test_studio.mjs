@@ -74,7 +74,7 @@ test('navigation stays Console-native with unique destinations',()=>{
   assert.equal(keys.length,new Set(keys).size);
   const labels=keys.map(key=>run('TOOL_PAGES['+JSON.stringify(key)+'].title'));
   assert.equal(labels.length,new Set(labels).size);
-  const testers={tester:'Request tester','plugin-builder':'Plugin Builder'};
+  const testers={tester:'Request tester'};
   keys.forEach((key,i)=>{
     if (testers[key]) assert.equal(labels[i],testers[key]);
     else assert.match(labels[i],/^\S+$/);
@@ -82,18 +82,14 @@ test('navigation stays Console-native with unique destinations',()=>{
   assert.ok(keys.includes('tasks') && keys.includes('runs'));
   assert.equal(run("'builder' in TOOL_PAGES"),false);
   assert.equal(run("Object.values(TOOL_PAGES).some(p=>String(p.href||'').includes('debugger'))"),false);
-  assert.equal(run("TOOL_PAGES['plugin-builder'].ext"),true);
-  assert.equal(run("TOOL_PAGES['plugin-builder'].href"),'/plugin-builder/');
-  assert.equal(run("TOOL_PAGES['plugin-builder'].group"),'Development');
-  assert.equal(run("toolUrl('plugin-builder')"),'/plugin-builder/');
-  assert.equal(run("'plugin-builder' in NATIVE_MORE_VIEWS"),false);
-  assert.equal(run("TOOL_PAGES.skills.ext"),true);
-  assert.equal(run("TOOL_PAGES.skills.href"),'/skills/');
-  assert.equal(run("'skills' in NATIVE_MORE_VIEWS"),false);
+  for (const removed of ['tests','mcp','skills','plugin-builder']) {
+    assert.equal(run(`${JSON.stringify(removed)} in TOOL_PAGES`),false);
+    assert.equal(run(`${JSON.stringify(removed)} in NATIVE_MORE_VIEWS`),false);
+  }
   assert.equal(run("toolUrl('tasks')"),'/console/tasks');
   assert.equal(run("toolUrl('runs')"),'/console/runs');
   assert.equal(run("TOOL_PAGES.functions.group"),'Resources');
-  assert.equal(run("Object.values(TOOL_PAGES).find(p=>p.title==='Expressions').group"),'Guides');
+  assert.equal(run("Object.values(TOOL_PAGES).find(p=>p.title==='Request tester').view"),'tester');
 });
 
 test('all native destinations round-trip, including old bookmarks',()=>{

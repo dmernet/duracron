@@ -149,6 +149,7 @@ Tasks reference plugin methods by ID and version just like built-ins. Each run r
 | [Mechanics and Q&A](docs/mechanics.md) | How plugins, methods, tasks, triggers and runs relate, and what happens to resources on uninstall or delete |
 | [Nodes reference](docs/nodes.md) | Task building blocks: `$ref`, node types, ports and edges |
 | [Expressions and functions](docs/functions_expressions.md) | `$ref` references, structured conditions and the dc1 expression language with the built-in function catalog |
+| [Built-in functions reference](docs/functions_reference.md) | All 86 `core` functions: signatures, parameter types, returns, semantics and limits |
 | [Task examples](docs/task_examples.md) | Copy-ready task JSON: webhook, IF/CASE, loop, parallel, subflow and schedule examples |
 | [Architecture](docs/architecture.md) | Storage, recovery, retries, cancellation, and backend boundaries with extensibility notes |
 | [API reference](docs/api.md) | Authentication, endpoints, pagination and errors |
@@ -294,6 +295,10 @@ python -m pytest -q
 Coverage includes API contracts and authentication, Task draft/publish validation, workflow control flow (IF/CASE/Loop/Parallel/Join/Subflow), webhook and response commit semantics, plugin ZIP/manifest/lifecycle/dependency protection/frozen providers, schedule CRUD/tick/misfire/overlap/concurrency deferral, execution backend leases/fencing/retries/side-effect matrix/recovery/timeout/cancellation, optional CORS and debug DB API, and Alembic migrations.
 
 </details>
+
+## Contact
+
+Questions, feedback or contributions: [info@dmer.net](mailto:info@dmer.net) · [GitHub](https://github.com/dmernet/duracron)
 
 ## License
 

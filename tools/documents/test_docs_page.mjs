@@ -7,6 +7,7 @@ import {readFileSync, readdirSync} from 'node:fs';
 function sandbox() {
   const ctx = vm.createContext({console, URL, URLSearchParams});
   const run = code => vm.runInContext(code, ctx);
+  run(readFileSync(new URL('./vendor/marked.min.js', import.meta.url), 'utf8'));
   run(readFileSync(new URL('./docs.js', import.meta.url), 'utf8'));
   return run;
 }
@@ -52,11 +53,11 @@ test('markdown renderer covers docs syntax and resolves links', () => {
   assert.match(html, /href="\/documents\/\?doc=architecture"/);
   assert.match(html, /href="https:\/\/example.com" target="_blank"/);
   assert.match(html, /<div class="code-wrap"><button type="button" class="code-copy"/);
-  assert.match(html, /<pre class="doc-code"><code>\{&quot;a&quot;: &quot;&lt;b&gt;&quot;\}<\/code><\/pre>/);
+  assert.match(html, /<pre class="doc-code"><code class="language-json">\{&quot;a&quot;: &quot;&lt;b&gt;&quot;\}\s*<\/code><\/pre>/);
   assert.match(html, /<table>/);
   assert.match(html, /<strong>bold<\/strong>/);
-  assert.match(html, /<ul><li>first<ul><li>nested<\/li><\/ul><\/li><li>second<\/li><\/ul>/);
-  assert.match(html, /<blockquote><p>quoted<\/p><\/blockquote>/);
+  assert.match(html, /<li>first\s*<ul>\s*<li>nested<\/li>\s*<\/ul>\s*<\/li>\s*<li>second<\/li>/);
+  assert.match(html, /<blockquote>\s*<p>quoted<\/p>\s*<\/blockquote>/);
   assert.match(html, /src="\/documents\/images\/diagram.png"/);
   assert.equal(toc.map(item => item.text).join(','), 'Section');
 });

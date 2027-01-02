@@ -153,7 +153,7 @@ A dc1 loop with state (`while` mode checks before entry and after each update; `
 
 ## 4. Built-in function catalog
 
-`GET /api/v1/functions` lists the live catalog with parameter schemas for your instance (the Console → Functions page renders it too). Signatures below are grouped by family.
+`GET /api/v1/functions` lists the live catalog with parameter schemas for your instance (the Console → Functions page renders it too). Signatures below are grouped by family — for per-function semantics and verified examples see the [Built-in functions reference](functions_reference.md).
 
 ### Math & numbers
 
