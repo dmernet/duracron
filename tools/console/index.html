@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en-US" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DuraCron Console</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23161614'/%3E%3Cpath d='M9 10.5 15 16l-6 5.5' fill='none' stroke='%23F5F5F2' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Crect x='17.5' y='19.3' width='6.5' height='2.4' rx='1.2' fill='%23E2552B'/%3E%3C/svg%3E">
+  <base href="/console/">
+  <script>if (location.protocol === 'file:') document.querySelector('base').remove();</script>
+  <link rel="stylesheet" href="css/console.css">
+</head>
+<body>
+  <div id="app" class="app" hidden>
+    <aside class="side">
+      <a class="brand" href="/" aria-label="DuraCron Tools">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect x="0.5" y="0.5" width="31" height="31" rx="6.5" fill="var(--mark-bg)" stroke="var(--mark-border)" stroke-width="1"/>
+          <path d="M9 10.5 15 16l-6 5.5" fill="none" stroke="var(--mark-fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+          <rect x="17.5" y="19.3" width="6.5" height="2.4" rx="1.2" fill="var(--accent)"/>
+        </svg>
+        <span class="brand-text"><b>DuraCron</b><span>Console</span></span>
+      </a>
+      <button id="jumpBtn" class="btn" type="button" aria-label="Find a page" aria-haspopup="dialog" aria-keyshortcuts="Meta+k Control+k"></button>
+      <nav id="nav" class="nav" aria-label="Main navigation"></nav>
+      <div class="side-foot">
+        <button id="connChip" class="conn-chip" type="button" title="Connection settings">
+          <i class="conn-dot"></i><span id="connLabel">Disconnected</span>
+        </button>
+        <button id="themeBtn" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme"></button>
+      </div>
+    </aside>
+    <main class="main">
+      <div id="view" class="view"></div>
+    </main>
+  </div>
+
+  <div id="connect" class="connect" hidden></div>
+  <dialog id="jump" aria-label="Find a page">
+    <div class="jump-head">
+      <input class="input" type="search" id="jumpQuery" autofocus autocomplete="off" aria-label="Search pages" placeholder="Search pages…">
+      <button class="icon-btn" type="button" aria-label="Close">×</button>
+    </div>
+    <nav id="jumpResults" aria-label="Matching pages"></nav>
+    <div id="jumpStatus" role="status"></div>
+  </dialog>
+  <div id="drawerRoot"></div>
+  <div id="modalRoot"></div>
+  <button id="backTop" class="backtop" type="button" title="Back to top" aria-label="Back to top" tabindex="-1">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+  </button>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <script src="js/console-core.js"></script>
+  <script src="js/console-runs.js"></script>
+  <script src="js/console-tasks.js"></script>
+  <script src="js/console-tester.js"></script>
+  <script src="js/console-mcp.js"></script>
+  <script src="js/console-v1.js"></script>
+  <script src="js/console-modules.js"></script>
+  <script src="js/console-functions.js"></script>
+  <script src="js/console-database.js"></script>
+  <script src="js/console-more.js"></script>
+  <script src="js/console-app.js"></script>
+</body>
+</html>

@@ -1,0 +1,76 @@
+{
+  "task_id": "parallel_fanout",
+  "name": "Parallel fan-out / join",
+  "version": "1.0.0",
+  "description": "Two parallel branches (billing + notification) join at parallel.join; the join output exposes per-branch status/output/error.",
+  "input_schema": {
+    "type": "object",
+    "required": ["order_id"],
+    "properties": { "order_id": { "type": "string" } }
+  },
+  "entry_node_id": "start",
+  "trigger_types": ["api"],
+  "nodes": [
+    { "node_id": "start", "node_type": "start", "config": {} },
+    {
+      "node_id": "fork",
+      "node_type": "parallel",
+      "config": {
+        "branches": [
+          { "branch_id": "billing", "entry_node_id": "bill_order" },
+          { "branch_id": "notification", "entry_node_id": "notify_user" }
+        ],
+        "failure_policy": "continue"
+      }
+    },
+    {
+      "node_id": "bill_order",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": { "data": { "order_id": { "$ref": "input.order_id" } }, "mapping": { "order_id": "order_id" }, "strict": true }
+      }
+    },
+    {
+      "node_id": "notify_user",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": { "message": "notify user", "data": { "$ref": "input.order_id" } }
+      }
+    },
+    {
+      "node_id": "join",
+      "node_type": "parallel.join",
+      "config": { "parallel_id": "fork", "wait_policy": "all" }
+    },
+    {
+      "node_id": "collect",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": { "$ref": "nodes.join.output" },
+          "mapping": { "failed_branches": "failed_branches", "billing": "branches.billing", "notification": "branches.notification" }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": { "output_mapping": { "branches": { "$ref": "nodes.collect.output" } } }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "fork" },
+    { "source": "fork", "source_port": "billing", "target": "bill_order", "target_port": "in" },
+    { "source": "fork", "source_port": "notification", "target": "notify_user", "target_port": "in" },
+    { "source": "bill_order", "source_port": "out", "target": "join", "target_port": "billing" },
+    { "source": "notify_user", "source_port": "out", "target": "join", "target_port": "notification" },
+    { "source": "join", "source_port": "out", "target": "collect", "target_port": "in" },
+    { "source": "collect", "source_port": "out", "target": "end", "target_port": "in" }
+  ]
+}

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en-US" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Plugin Builder · DuraCron Tools</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23161614'/%3E%3Cpath d='M9 10.5 15 16l-6 5.5' fill='none' stroke='%23F5F5F2' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3Crect x='17.5' y='19.3' width='6.5' height='2.4' rx='1.2' fill='%23E2552B'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/console/css/console.css">
+  <link rel="stylesheet" href="css/plugin-builder.css">
+</head>
+<body>
+  <header class="pb-top">
+    <a class="pb-brand" href="/" aria-label="DuraCron Tools">
+      <svg class="pb-mark" viewBox="0 0 32 32" aria-hidden="true">
+        <rect x="0.5" y="0.5" width="31" height="31" rx="6.5" fill="var(--mark-bg)" stroke="var(--mark-border)" stroke-width="1"/>
+        <path d="M9 10.5 15 16l-6 5.5" fill="none" stroke="var(--mark-fg)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+        <rect x="17.5" y="19.3" width="6.5" height="2.4" rx="1.2" fill="var(--accent)"/>
+      </svg>
+      <span class="pb-brand-text"><b>DuraCron</b><span>Plugin Builder</span></span>
+    </a>
+    <div class="pb-top-actions">
+      <button id="connBtn" class="pb-conn" type="button" title="Instance connection">
+        <i class="conn-dot"></i><span id="connLabel">Checking…</span>
+      </button>
+      <button id="themeBtn" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme"></button>
+    </div>
+  </header>
+
+  <main class="pb-main">
+    <div id="pbRoot"></div>
+  </main>
+
+  <div id="modalRoot"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+  <script src="js/import-zip.js"></script>
+  <script src="js/plugin-builder.js"></script>
+</body>
+</html>

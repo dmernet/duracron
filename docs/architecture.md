@@ -2,6 +2,8 @@
 
 This document describes the module boundaries, data model, execution and commit semantics, and recovery behavior of the single-instance core engine.
 
+![DuraCron architecture: triggers feed RunService, which submits runs to the durable queue; workers run the FlowEngine against built-in and plugin methods; recovery and streams guard execution; engine.db and business.db persist all state](images/architecture.svg)
+
 ## 1. Modules and Dependencies
 
 | Module | Responsibility | Dependency rules |
@@ -21,7 +23,7 @@ This document describes the module boundaries, data model, execution and commit 
 
 Key principle: task definitions and flow execution are unaware of the execution backend. The execution backend receives plain data objects (`RunSubmission`, `ClaimedJob`, `FailureInfo`, `CommitOutcome`); database connections never leak upward.
 
-### Backend boundaries
+### Backend boundaries and extensibility
 
 `Engine(settings, factories=BackendFactories(...))` composes a single Engine. Override individual factory callables in tests. Runtime configuration cannot specify arbitrary import paths.
 
@@ -32,6 +34,22 @@ Key principle: task definitions and flow execution are unaware of the execution 
 | BusinessDataAccess | SqliteBusinessAdapter | Business query and write permissions on a separate file |
 | PluginExecutionBackend | InProcessBackend | Load exact packages, describe methods, invoke a single attempt, cancel and retire |
 | RateLimitBackend | InMemoryRateLimitBackend | Atomic route admission, with policy and HTTP handling at ingress |
+
+How extensible each contract is today, and what a second implementation must honor:
+
+| Contract | Extensibility status | What a replacement must reproduce |
+| --- | --- | --- |
+| ExecutionBackend | Declared contract (`app/execution/interface.py`) covers the whole durable path; a new backend is a first-class extension point. | Lease/fencing discipline (`lease_version` strictly-future expiry, stale commits rejected), retry classification, side-effect confirmation, checkpoint-per-commit, frozen-provider resolution, and the streams capability for live HTTP. See the interface's negative-test table above. Roadmap: an external durable-execution backend such as Temporal — [outlook](roadmap.md). |
+| DatabaseBackend / JobLeaseStore | Factory-injectable in tests; runtime config supports SQLite only. | The guarded job mutation protocol: `BEGIN IMMEDIATE`-equivalent serialization, claim/lease renewal/terminal writes in one transaction, strictly-future expiry checks. A PostgreSQL engine store is the natural future implementation ([outlook](roadmap.md)). |
+| BusinessDataAccess | Two tiers: `query`/`execute` always required; the bundle-plan capability (`plan_changes`, `apply_changes`, `transaction`, `lookup_receipt`, `identity`) is optional and checked at selection. | Query/execute-only adapters work for `core.db_*` methods but return `BUSINESS_BUNDLE_UNSUPPORTED` for imports. A new store should implement both tiers to keep bundle imports working. |
+| PluginExecutionBackend | `ENGINE_PLUGIN_EXECUTION_BACKEND` names the implementation; `inprocess` ships today. | Load the exact pinned package version, describe method contracts, invoke one attempt with logging/cancellation/secrets/artifacts hosts, and support cancel + retire. A subprocess or container backend is the stepping stone to isolated execution ([outlook](roadmap.md)). |
+| RateLimitBackend | `ENGINE_RATE_LIMIT_BACKEND=inmemory`; fixed UTC minute windows, counters reset on restart. | Atomic admission per (route, window). A shared-store implementation is drop-in for multi-process deployments. |
+
+Extending without replacing (the supported everyday paths):
+
+- **New methods**: plugin packages register `method_id@version` entries next to built-ins; tasks pin exact versions at publish. No engine changes.
+- **New expression functions**: plugins contribute dc1 functions (`function_id` + version), pinned via `function_versions`. See [Expressions and functions](functions_expressions.md).
+- **New node types**: not currently pluggable — the flow interpreter ships with `start`, `end`, `method`, `response`, `condition.if`, `condition.case`, `loop`, `parallel`, `parallel.join`, `subflow` (see `GET /api/v1/meta`). Compose complex behavior from methods plus these nodes.
 
 A job claim, node attempt, Run transition and claim event share one write transaction. SQLite takes BEGIN IMMEDIATE before selection. A live owner must match the worker and fencing token with a strictly future expiry. Equality permits recovery. The caller determines retry or interruption and checks terminal duplicates. The inspector uses separate read-only connections.
 
@@ -96,7 +114,7 @@ Table definitions live in `app/storage/models/__init__.py`; Alembic revisions `0
 - `ExecutionState` holds `scopes` (root/loop/iteration/parallel/branch/subflow), node results, `tokens` (execution cursors with `scope_path`, `join_scope_id`, etc.), and `terminal`. Each node result is stored under the shared prefix `nodes.<node_id>` (including loop iteration subtrees).
 - **IF**: `condition.if` outputs `result` and `port` (`true`/`false`); expression evaluation must yield a boolean, otherwise `EXPRESSION_TYPE_ERROR`.
 - **CASE**: evaluates `cases` in order; the first match outputs `matched=<case_id>` and follows the same-named port; otherwise the `default` port is taken (the default port always exists; `config.default`, if supplied, must be boolean).
-- **Loop**. Legacy Tasks support only `for_each`. Each iteration has its own body scope and execution records. With `settings.expression_language=dc1`, `while` checks the condition before entry and after each update. `do_while` always enters once and checks after each update. Initialize `loop.state` with `initial_state`. Both `body_return` and `continue` evaluate all `update_state` fields against the same prior state and apply them together. A `break` counts the current iteration and skips the update. Set `collect=false` to omit per-iteration history. Extended loops return `state` and `exit_reason` (`condition_false`, `exhausted` or `break`) alongside `items`, `count` and `iterations`. The smaller of `max_iterations` and engine `max_loop_iterations` limits execution. An oversized collection or a still-true condition at the cap fails with `LOOP_LIMIT_EXCEEDED`. See [Task specification](task_spec.md) for dc1 loop configuration details and [Response kit and workflow examples](response_kit_walkthrough.md) for streaming examples.
+- **Loop**. Legacy Tasks support only `for_each`. Each iteration has its own body scope and execution records. With `settings.expression_language=dc1`, `while` checks the condition before entry and after each update. `do_while` always enters once and checks after each update. Initialize `loop.state` with `initial_state`. Both `body_return` and `continue` evaluate all `update_state` fields against the same prior state and apply them together. A `break` counts the current iteration and skips the update. Set `collect=false` to omit per-iteration history. Extended loops return `state` and `exit_reason` (`condition_false`, `exhausted` or `break`) alongside `items`, `count` and `iterations`. The smaller of `max_iterations` and engine `max_loop_iterations` limits execution. An oversized collection or a still-true condition at the cap fails with `LOOP_LIMIT_EXCEEDED`. See [Task specification details for dc1 loops](functions_expressions.md) and [Response kit and workflow examples](response_kit_walkthrough.md) for streaming examples.
 - **Parallel/Join**: `parallel` creates tokens for branch entry nodes via branch ports; `parallel.join` waits (`wait_policy=all`) and outputs `{branches: {branch_id: {status, output, error}}, failed_branches, failure_policy}`. With `failure_policy=fail_fast`, the first branch failure cancels other branches and fails the run with `PARALLEL_BRANCH_FAILED` (explicit error handling can recover); with `continue`, the run does not fail from a single branch failure.
 - **Subflow**: creates a child run (`trigger_source=subflow`, `trigger_ref=<parent_run_id>`, `parent_run_id`, `subflow_depth+1`); `input_mapping` resolves to an object used as child input; `output_mapping` maps `{parent_output_field: child_output_path}`; `failure_policy=fail_parent|handle_error`. Publish validation checks referenced tasks exist and are published, call cycles, and depth. Child run completion wakes or propagates through `_drain_subflows_tx` / `propagate_child_terminal`.
 - **End**: `output_mapping` assembles run output with `$ref` expressions (or object literals); successful output is an object.

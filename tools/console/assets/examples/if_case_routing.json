@@ -1,0 +1,197 @@
+{
+  "task_id": "if_case_routing",
+  "name": "IF / CASE routing",
+  "version": "1.0.0",
+  "description": "Demonstrates condition.if (>= 100 -> manual review) then condition.case on the amount bucket.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "amount"
+    ],
+    "properties": {
+      "amount": {
+        "type": "number",
+        "minimum": 0
+      },
+      "currency": {
+        "type": "string",
+        "enum": [
+          "CNY",
+          "USD"
+        ]
+      }
+    }
+  },
+  "entry_node_id": "start",
+  "trigger_types": [
+    "api"
+  ],
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "check_amount",
+      "node_type": "condition.if",
+      "config": {
+        "expression": {
+          "operator": "gte",
+          "left": {
+            "$ref": "input.amount"
+          },
+          "right": 100
+        }
+      }
+    },
+    {
+      "node_id": "review_bucket",
+      "node_type": "condition.case",
+      "config": {
+        "expression": {
+          "$ref": "input.amount"
+        },
+        "cases": [
+          {
+            "case_id": "zero",
+            "operator": "eq",
+            "value": 0
+          },
+          {
+            "case_id": "small",
+            "operator": "lt",
+            "value": 50
+          }
+        ],
+        "default": true
+      }
+    },
+    {
+      "node_id": "manual_review",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "manual review required",
+          "data": {
+            "$ref": "input"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "auto_approve",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "auto approved",
+          "data": {
+            "$ref": "input"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "mark_zero",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "zero amount"
+        }
+      }
+    },
+    {
+      "node_id": "mark_small",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "small amount"
+        }
+      }
+    },
+    {
+      "node_id": "mark_regular",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "regular amount"
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": {
+          "amount": {
+            "$ref": "input.amount"
+          },
+          "currency": {
+            "$ref": "input.currency"
+          }
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "check_amount"
+    },
+    {
+      "source": "check_amount",
+      "source_port": "true",
+      "target": "manual_review"
+    },
+    {
+      "source": "check_amount",
+      "source_port": "false",
+      "target": "review_bucket"
+    },
+    {
+      "source": "review_bucket",
+      "source_port": "zero",
+      "target": "mark_zero"
+    },
+    {
+      "source": "review_bucket",
+      "source_port": "small",
+      "target": "mark_small"
+    },
+    {
+      "source": "review_bucket",
+      "source_port": "default",
+      "target": "mark_regular"
+    },
+    {
+      "source": "auto_approve",
+      "target": "end"
+    },
+    {
+      "source": "manual_review",
+      "target": "auto_approve"
+    },
+    {
+      "source": "mark_zero",
+      "target": "end"
+    },
+    {
+      "source": "mark_small",
+      "target": "end"
+    },
+    {
+      "source": "mark_regular",
+      "target": "end"
+    }
+  ]
+}

@@ -1,0 +1,36 @@
+{
+  "plugin_id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "__VERSION__",
+  "description": "__DESCRIPTION__",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [
+    {
+      "method_id": "__PLUGIN_ID__.query",
+      "name": "Query",
+      "version": "__VERSION__",
+      "description": "Echo the input query back as a structured result.",
+      "entrypoint": "methods.query:execute",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "minLength": 1, "description": "Text to process." }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "result": { "type": "string" }
+        },
+        "required": ["result"]
+      },
+      "timeout": 10,
+      "retry_policy": { "max_attempts": 1, "delay_seconds": 0 },
+      "idempotency": "execution_id",
+      "side_effect": false
+    }
+  ]
+}

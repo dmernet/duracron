@@ -1,0 +1,122 @@
+{
+  "task_id": "simple_echo",
+  "name": "Simple echo (HTTP / API)",
+  "version": "1.0.0",
+  "description": "Receives API or Webhook input, reshapes it with core.json_transform and commits an HTTP Response node.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "message": {
+        "type": "string"
+      },
+      "body": {
+        "type": "object"
+      }
+    }
+  },
+  "output_schema": {},
+  "entry_node_id": "start",
+  "trigger_types": [
+    "api",
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 60
+  },
+  "metadata": {
+    "example": true,
+    "category": "webhook-response"
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "shape",
+      "node_type": "method",
+      "name": "Extract common fields",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": {
+            "$ref": "input"
+          },
+          "mapping": {
+            "message": "message",
+            "order_id": "body.order_id",
+            "client": "headers.X-Client"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "name": "Return HTTP response",
+      "config": {
+        "status_code": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "echo": {
+              "$ref": "nodes.shape.output"
+            }
+          },
+          "error": null
+        }
+      }
+    },
+    {
+      "node_id": "audit",
+      "node_type": "method",
+      "name": "Audit log after response",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "echo responded",
+          "data": {
+            "$ref": "nodes.shape.output"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "source_port": "out",
+      "target": "shape",
+      "target_port": "in"
+    },
+    {
+      "source": "shape",
+      "source_port": "out",
+      "target": "respond",
+      "target_port": "in"
+    },
+    {
+      "source": "respond",
+      "source_port": "out",
+      "target": "audit",
+      "target_port": "in"
+    },
+    {
+      "source": "audit",
+      "source_port": "out",
+      "target": "end",
+      "target_port": "in"
+    }
+  ]
+}

@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en-US">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Skills · DuraCron Tools</title>
+<style>
+  :root {
+    --bg: #f7f7f4; --panel: #ffffff; --line: #e4e4de; --ink: #1c1c1a; --ink-2: #55554f;
+    --ink-3: #8f8f86; --accent: #2b6cb0; --ok: #217a4b; --panel-2: #f2f2ee;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181a; --panel: #1f2124; --line: #33363a; --ink: #e8e8e4; --ink-2: #a5a59d;
+      --ink-3: #6e6e66; --accent: #6ca0d8; --ok: #5cb982; --panel-2: #26282c;
+    }
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--ink); font-family: var(--font); padding: 40px 24px; }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  .crumb { font-size: 12.5px; color: var(--ink-3); margin-bottom: 18px; }
+  .crumb a { color: var(--accent); text-decoration: none; }
+  h1 { font-size: 22px; font-weight: 600; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .badge { font-size: 11px; color: var(--ok); border: 1px solid var(--ok); border-radius: 999px; padding: 2px 10px; font-weight: 500; }
+  .lede { color: var(--ink-2); font-size: 13.5px; line-height: 1.7; margin: 12px 0 22px; }
+  .lede code, .panel code { font-family: var(--mono); font-size: 0.92em; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { font-size: 14px; font-weight: 600; margin-bottom: 10px; }
+  .panel p { color: var(--ink-2); font-size: 12.5px; line-height: 1.7; }
+  ul.plain { margin: 8px 0 0; padding: 0; list-style: none; }
+  ul.plain li { color: var(--ink-2); font-size: 12.5px; padding: 3px 0; line-height: 1.6; }
+  ul.plain li::before { content: "·"; margin-right: 8px; color: var(--ink-3); }
+  ul.plain a { color: var(--accent); text-decoration: none; }
+  pre {
+    font-family: var(--mono); font-size: 12px; line-height: 1.6; background: var(--bg);
+    border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; margin-top: 10px;
+    white-space: pre;
+  }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .btn { font: inherit; font-size: 12.5px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); border-radius: 7px; padding: 6px 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  .btn:hover { border-color: var(--ink-3); }
+  .btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .btn.primary:hover { opacity: 0.88; }
+  .tabs { display: flex; gap: 4px; margin-top: 10px; flex-wrap: wrap; }
+  .tabs button { font: inherit; font-size: 12px; background: none; border: 1px solid transparent; color: var(--ink-2); padding: 5px 9px; border-radius: 6px; cursor: pointer; }
+  .tabs button.on { background: var(--panel-2); border-color: var(--line); color: var(--ink); }
+  .code-head { display: flex; justify-content: flex-end; margin-top: 10px; }
+  .code-head .btn { padding: 3px 9px; font-size: 11.5px; }
+
+  .skill + .skill { margin-top: 14px; }
+  .skill-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+  .skill-name { font-size: 15px; font-weight: 600; font-family: var(--mono); }
+  .skill-name small { font-family: var(--font); font-weight: 400; font-size: 11.5px; color: var(--ink-3); margin-left: 8px; }
+  .skill p.desc { color: var(--ink-2); font-size: 12.5px; line-height: 1.65; margin-top: 6px; max-width: 560px; }
+  .files { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 12px; }
+  .files a { font-family: var(--mono); font-size: 11px; color: var(--ink-2); text-decoration: none; border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; }
+  .files a:hover { border-color: var(--ink-3); color: var(--ink); }
+  .files a.script { color: var(--accent); }
+  .preview { max-height: 360px; white-space: pre; margin-top: 12px; }
+  .empty { color: var(--ink-3); font-size: 12.5px; }
+  .err { color: #a53a2c; font-size: 12.5px; }
+  @media (max-width: 640px) {
+    body { padding: 22px 14px; }
+    .skill-head .row { width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="crumb"><a href="/">← DuraCron Tools</a></div>
+  <h1>Agent Skills <span class="badge" id="count">loading…</span></h1>
+  <p class="lede">Skills are portable instruction packs for coding agents: a <code>SKILL.md</code> with the rules and workflow, plus references and helper scripts. Download a ZIP and unpack it into your agent's skills directory, or read the files straight from this server. Read-only — the listing mirrors the repository's <code>skills/</code> directory.</p>
+
+  <div id="list"><div class="panel"><p class="empty">Loading skills…</p></div></div>
+
+  <div class="panel">
+    <h2>Install</h2>
+    <div class="tabs" id="installTabs">
+      <button data-tab="claude" class="on">Claude Code</button>
+      <button data-tab="workbuddy">WorkBuddy</button>
+      <button data-tab="generic">Generic / curl</button>
+      <button data-tab="index">Index JSON</button>
+    </div>
+    <div class="code-head"><button class="btn" id="copyBtn" type="button">Copy</button></div>
+    <pre id="installCode">Loading…</pre>
+  </div>
+
+  <div class="panel">
+    <h2>How it fits together</h2>
+    <ul class="plain">
+      <li><b>Skills</b> teach a coding agent the workflow and plugin rules over the plain REST API — no server component required.</li>
+      <li><b>MCP</b> (<a href="/mcp/">/mcp/</a>) exposes 18 named tools with permission profiles for agents that support Model Context Protocol.</li>
+      <li><b>Plugin Builder</b> (<a href="/plugin-builder/">/plugin-builder/</a>) and <code>plugin-kit/</code> produce and package plugins; the <code>duracron-plugin</code> skill explains how to drive them.</li>
+      <li><code>GET /skills/index.json</code> lists every skill with descriptions, files and download URLs for programmatic discovery.</li>
+      <li><code>GET /skills/&lt;name&gt;.zip</code> returns an archive with a single top-level <code>&lt;name&gt;/</code> folder, ready to unpack into a skills directory.</li>
+    </ul>
+  </div>
+</div>
+<script>
+'use strict';
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const origin = location.origin;
+let skills = [];
+
+const SNIPPETS = {
+  claude: () => [
+    ...skills.map(s => `curl -fsSL ${origin}${s.zip} -o /tmp/${s.name}.zip`),
+    'mkdir -p ~/.claude/skills',
+    ...skills.map(s => `unzip -o /tmp/${s.name}.zip -d ~/.claude/skills`),
+  ].join('\n'),
+  workbuddy: () => [
+    ...skills.map(s => `curl -fsSL ${origin}${s.zip} -o /tmp/${s.name}.zip`),
+    'mkdir -p ~/.workbuddy/skills',
+    ...skills.map(s => `unzip -o /tmp/${s.name}.zip -d ~/.workbuddy/skills`),
+  ].join('\n'),
+  generic: () => `curl -fsSL ${origin}/skills/duracron.zip -o duracron.zip\nunzip -o duracron.zip -d <agent-skills-dir>   # creates <agent-skills-dir>/duracron/SKILL.md`,
+  index: () => `curl -fsSL ${origin}/skills/index.json | python3 -m json.tool`,
+};
+
+let activeTab = 'claude';
+function renderSnippet() {
+  const el = $('#installCode');
+  if (el) el.textContent = SNIPPETS[activeTab]();
+}
+
+function renderSkills() {
+  const box = $('#list');
+  const count = $('#count');
+  if (!skills.length) {
+    if (count) count.textContent = '0 skills';
+    if (box) box.innerHTML = '<div class="panel"><p class="empty">No skills found under skills/.</p></div>';
+    return;
+  }
+  if (count) count.textContent = `${skills.length} skills`;
+  box.innerHTML = skills.map(s => `<div class="panel skill">
+    <div class="skill-head">
+      <div>
+        <div class="skill-name">${esc(s.name)}<small>${esc(s.title || '')}</small></div>
+        <p class="desc">${esc(s.description || '')}</p>
+      </div>
+      <div class="row">
+        <button class="btn" type="button" data-preview="${esc(s.name)}">View SKILL.md</button>
+        <a class="btn primary" href="${esc(s.zip)}" download>Download ZIP</a>
+      </div>
+    </div>
+    <div class="files">${s.files.map(f => `<a href="/skills/${esc(s.name)}/${esc(f)}" class="${f.endsWith('.py') ? 'script' : ''}" target="_blank" rel="noopener">${esc(f)}</a>`).join('')}</div>
+    <pre class="preview" id="preview-${esc(s.name)}" hidden></pre>
+  </div>`).join('');
+  box.querySelectorAll('button[data-preview]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const name = btn.dataset.preview;
+      const pre = $(`#preview-${CSS.escape(name)}`);
+      const info = skills.find(x => x.name === name);
+      if (!pre || !info) return;
+      if (!pre.hidden) { pre.hidden = true; btn.textContent = 'View SKILL.md'; return; }
+      if (!pre.textContent) {
+        pre.textContent = 'Loading…';
+        try {
+          const res = await fetch(info.skill_md, { cache: 'no-store' });
+          pre.textContent = res.ok ? await res.text() : `Failed to load ${info.skill_md} (HTTP ${res.status})`;
+        } catch (e) {
+          pre.textContent = 'Failed to load: ' + e.message;
+        }
+      }
+      pre.hidden = false;
+      btn.textContent = 'Hide SKILL.md';
+    });
+  });
+}
+
+async function init() {
+  try {
+    const res = await fetch('/skills/index.json', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    skills = Array.isArray(data.skills) ? data.skills : [];
+  } catch (e) {
+    $('#count').textContent = 'unavailable';
+    $('#list').innerHTML = `<div class="panel"><p class="err">Could not load /skills/index.json: ${esc(e.message)}</p></div>`;
+    $('#installCode').textContent = '';
+    return;
+  }
+  renderSkills();
+  renderSnippet();
+}
+
+document.querySelectorAll('#installTabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll('#installTabs button').forEach(b => b.classList.toggle('on', b === btn));
+    renderSnippet();
+  });
+});
+
+$('#copyBtn').addEventListener('click', async () => {
+  const text = $('#installCode').textContent;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(text); $('#copyBtn').textContent = 'Copied'; }
+    else { throw new Error('clipboard unavailable'); }
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); $('#copyBtn').textContent = 'Copied'; } catch (err) { $('#copyBtn').textContent = 'Copy failed'; }
+    ta.remove();
+  }
+  setTimeout(() => { $('#copyBtn').textContent = 'Copy'; }, 1600);
+});
+
+init();
+</script>
+</body>
+</html>

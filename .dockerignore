@@ -2,6 +2,10 @@
 .gitignore
 .dockerignore
 .pytest_cache
+.pytest-tmp
+**/.pytest-tmp
+node_modules
+**/node_modules
 .ruff_cache
 .mypy_cache
 .tmp

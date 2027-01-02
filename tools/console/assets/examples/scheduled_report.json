@@ -1,0 +1,75 @@
+{
+  "task_id": "scheduled_report",
+  "name": "Scheduled report",
+  "version": "1.0.0",
+  "description": "Schedule-triggered task: waits briefly, writes a structured log and maps the Run id into its output.",
+  "entry_node_id": "start",
+  "trigger_types": [
+    "schedule"
+  ],
+  "settings": {
+    "timeout": 30
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "prepare",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.delay",
+        "method_version": "1.0.0",
+        "inputs": {
+          "seconds": 0.2
+        }
+      }
+    },
+    {
+      "node_id": "report",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "scheduled report generated",
+          "data": {
+            "run_id": {
+              "$ref": "run.id"
+            }
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": {
+          "run_id": {
+            "$ref": "run.id"
+          },
+          "report": {
+            "$ref": "nodes.report.output"
+          }
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "prepare"
+    },
+    {
+      "source": "prepare",
+      "target": "report"
+    },
+    {
+      "source": "report",
+      "target": "end"
+    }
+  ]
+}

@@ -1,0 +1,197 @@
+{
+  "task_id": "inventory_webhook",
+  "name": "Inventory webhook (early response + background update)",
+  "version": "1.0.0",
+  "description": "Webhook task: queries inventory through the inventory plugin, commits the HTTP Response node early, then adjusts stock in the background.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "sku",
+      "delta"
+    ],
+    "properties": {
+      "sku": {
+        "type": "string",
+        "minLength": 1
+      },
+      "delta": {
+        "type": "integer"
+      }
+    }
+  },
+  "entry_node_id": "start",
+  "trigger_types": [
+    "webhook"
+  ],
+  "settings": {
+    "timeout": 60
+  },
+  "metadata": {
+    "requires_plugin": "inventory@1.0.0"
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "query_inventory",
+      "node_type": "method",
+      "config": {
+        "method_id": "inventory.query",
+        "method_version": "1.0.0",
+        "inputs": {
+          "sku": {
+            "$ref": "input.sku"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "check_stock",
+      "node_type": "condition.if",
+      "config": {
+        "expression": {
+          "operator": "gt",
+          "left": {
+            "$ref": "nodes.query_inventory.output.quantity"
+          },
+          "right": 0
+        }
+      }
+    },
+    {
+      "node_id": "respond",
+      "node_type": "response",
+      "config": {
+        "status_code": 200,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "success": true,
+          "data": {
+            "sku": {
+              "$ref": "nodes.query_inventory.output.sku"
+            },
+            "quantity": {
+              "$ref": "nodes.query_inventory.output.quantity"
+            },
+            "available": {
+              "$ref": "nodes.query_inventory.output.available"
+            }
+          },
+          "error": null
+        }
+      }
+    },
+    {
+      "node_id": "update_inventory",
+      "node_type": "method",
+      "config": {
+        "method_id": "inventory.update",
+        "method_version": "1.0.0",
+        "inputs": {
+          "sku": {
+            "$ref": "input.sku"
+          },
+          "delta": {
+            "$ref": "input.delta"
+          }
+        },
+        "retry": {
+          "max_attempts": 2,
+          "delay_seconds": 1,
+          "retry_on": [
+            "execution_error",
+            "timeout"
+          ]
+        }
+      }
+    },
+    {
+      "node_id": "out_of_stock_response",
+      "node_type": "response",
+      "config": {
+        "status_code": 409,
+        "headers": {
+          "Content-Type": "application/json"
+        },
+        "body": {
+          "success": false,
+          "data": {
+            "sku": {
+              "$ref": "nodes.query_inventory.output.sku"
+            }
+          },
+          "error": {
+            "code": "OUT_OF_STOCK",
+            "message": "no stock available for the requested sku",
+            "details": []
+          }
+        }
+      }
+    },
+    {
+      "node_id": "audit",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "inventory updated",
+          "data": {
+            "$ref": "nodes.update_inventory.output"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {}
+    },
+    {
+      "node_id": "end_declined",
+      "node_type": "end",
+      "config": {}
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "query_inventory"
+    },
+    {
+      "source": "query_inventory",
+      "target": "check_stock"
+    },
+    {
+      "source": "check_stock",
+      "source_port": "true",
+      "target": "respond"
+    },
+    {
+      "source": "check_stock",
+      "source_port": "false",
+      "target": "out_of_stock_response"
+    },
+    {
+      "source": "respond",
+      "target": "update_inventory"
+    },
+    {
+      "source": "update_inventory",
+      "target": "audit"
+    },
+    {
+      "source": "audit",
+      "target": "end"
+    },
+    {
+      "source": "out_of_stock_response",
+      "target": "end_declined"
+    }
+  ]
+}

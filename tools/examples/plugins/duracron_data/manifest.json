@@ -1,0 +1,42 @@
+{
+  "plugin_id": "duracron.data",
+  "name": "DuraCron Data Format Pack",
+  "version": "1.0.0",
+  "description": "Official data-format parsing methods (CSV, XML, YAML).",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [
+    {"method_id": "data.csv_parse", "name": "CSV Parse", "version": "1.0.0",
+     "entrypoint": "methods.data:csv_parse",
+     "input_schema": {"type": "object", "required": ["text"], "properties": {
+       "text": {"type": "string"}, "delimiter": {"type": "string"},
+       "has_header": {"type": "boolean"}, "encoding": {"type": "string", "enum": ["utf-8", "utf-8-sig"]}},
+       "additionalProperties": false},
+     "output_schema": {"type": "object"}, "timeout": 30,
+     "retry_policy": {"max_attempts": 1, "delay_seconds": 0},
+     "idempotency": "execution_id", "side_effect": false},
+    {"method_id": "data.csv_emit", "name": "CSV Emit", "version": "1.0.0",
+     "entrypoint": "methods.data:csv_emit",
+     "input_schema": {"type": "object", "required": ["rows"], "properties": {
+       "rows": {"type": "array"}, "columns": {"type": "array"}, "delimiter": {"type": "string"},
+       "include_header": {"type": "boolean"}}, "additionalProperties": false},
+     "output_schema": {"type": "object"}, "timeout": 30,
+     "retry_policy": {"max_attempts": 1, "delay_seconds": 0},
+     "idempotency": "execution_id", "side_effect": false},
+    {"method_id": "data.xml_parse", "name": "XML Parse", "version": "1.0.0",
+     "entrypoint": "methods.data:xml_parse",
+     "input_schema": {"type": "object", "required": ["text"], "properties": {
+       "text": {"type": "string"}, "attr_prefix": {"type": "string"}, "text_key": {"type": "string"}},
+       "additionalProperties": false},
+     "output_schema": {"type": "object"}, "timeout": 30,
+     "retry_policy": {"max_attempts": 1, "delay_seconds": 0},
+     "idempotency": "execution_id", "side_effect": false},
+    {"method_id": "data.yaml_parse", "name": "YAML Parse", "version": "1.0.0",
+     "entrypoint": "methods.data:yaml_parse",
+     "input_schema": {"type": "object", "required": ["text"], "properties": {
+       "text": {"type": "string"}, "multi_document": {"type": "boolean"}}, "additionalProperties": false},
+     "output_schema": {"type": "object"}, "timeout": 30,
+     "retry_policy": {"max_attempts": 1, "delay_seconds": 0},
+     "idempotency": "execution_id", "side_effect": false}
+  ]
+}

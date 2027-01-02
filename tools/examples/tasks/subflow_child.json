@@ -1,0 +1,36 @@
+{
+  "task_id": "subflow_child",
+  "name": "Subflow child",
+  "version": "1.0.0",
+  "description": "Child task called by subflow_parent; normalizes input.text and maps its final output.",
+  "input_schema": {
+    "type": "object",
+    "required": ["text"],
+    "properties": { "text": { "type": "string", "minLength": 1 } }
+  },
+  "entry_node_id": "start",
+  "trigger_types": ["subflow"],
+  "nodes": [
+    { "node_id": "start", "node_type": "start", "config": {} },
+    {
+      "node_id": "normalize",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": { "data": { "text": { "$ref": "input.text" } }, "mapping": { "text": "text" }, "strict": true }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": { "processed_text": { "$ref": "nodes.normalize.output.text" } }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "target": "normalize" },
+    { "source": "normalize", "target": "end" }
+  ]
+}

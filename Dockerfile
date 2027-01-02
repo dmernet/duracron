@@ -11,7 +11,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     ENGINE_PORT=8000 \
     ENGINE_DATA_DIR=/app/data \
     ENGINE_PLUGIN_DIR=/app/plugins \
-    ENGINE_LOG_LEVEL=INFO
+    ENGINE_LOG_LEVEL=INFO \
+    ENGINE_DEBUGGER_HOST=0.0.0.0 \
+    ENGINE_DEBUGGER_PORT=8080 \
+    ENGINE_DEBUGGER_BACKEND=http://127.0.0.1:8000 \
+    ENGINE_MCP_HOST=0.0.0.0 \
+    ENGINE_MCP_PORT=8090
 
 WORKDIR /app
 
@@ -26,6 +31,7 @@ COPY alembic ./alembic
 COPY alembic.ini ./
 COPY scripts ./scripts
 COPY docs ./docs
+COPY tools ./tools
 COPY README.md ./
 
 # Non-root runtime user; /app/data (SQLite DBs) and /app/plugins (plugin ZIP installs) are volumes.
@@ -37,10 +43,12 @@ RUN groupadd --system duracron \
 
 USER duracron
 
-EXPOSE 8000
+EXPOSE 8000 8080 8090
 VOLUME ["/app/data", "/app/plugins"]
 
+# Healthy when the engine (/healthz), the tools server (/ on 8080, unless disabled)
+# and the standalone MCP HTTP server (/ on 8090, unless disabled) respond.
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-    CMD sh -c 'python -c "import os,sys,urllib.request; p=os.environ.get(\"ENGINE_PORT\",\"8000\"); sys.exit(0 if urllib.request.urlopen(\"http://127.0.0.1:\"+p+\"/healthz\", timeout=3).status==200 else 1)"'
+    CMD python -c "import os,sys,urllib.request as u; e=os.environ; t=(e.get('ENGINE_ENABLE_TOOLS') or 'true')=='true'; urls=['http://127.0.0.1:%s/healthz' % (e.get('ENGINE_PORT') or '8000')]; urls+=(['http://127.0.0.1:%s/' % (e.get('ENGINE_DEBUGGER_PORT') or '8080')] if t else []); urls+=(['http://127.0.0.1:%s/' % (e.get('ENGINE_MCP_PORT') or '8090')] if t and (e.get('ENGINE_ENABLE_MCP_HTTP') or 'true')=='true' else []); sys.exit(0 if all(u.urlopen(x, timeout=3).status == 200 for x in urls) else 1)"
 
 ENTRYPOINT ["/app/scripts/entrypoint.sh"]

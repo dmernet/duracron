@@ -1,0 +1,128 @@
+{
+  "task_id": "subflow_parent",
+  "name": "Subflow parent",
+  "version": "1.0.0",
+  "description": "Calls subflow_child@1.0.0 as an independent Child Run; failure_policy=handle_error routes child failures to the 'error' outlet.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "text"
+    ],
+    "properties": {
+      "text": {
+        "type": "string",
+        "minLength": 1
+      }
+    }
+  },
+  "entry_node_id": "start",
+  "trigger_types": [
+    "api"
+  ],
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "call_child",
+      "node_type": "subflow",
+      "config": {
+        "task_id": "subflow_child",
+        "task_version": "1.0.0",
+        "input_mapping": {
+          "text": {
+            "$ref": "input.text"
+          }
+        },
+        "output_mapping": {
+          "result": "processed_text"
+        },
+        "failure_policy": "handle_error"
+      }
+    },
+    {
+      "node_id": "on_success",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "child succeeded",
+          "data": {
+            "$ref": "nodes.call_child.output"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "on_error",
+      "node_type": "method",
+      "config": {
+        "method_id": "core.log",
+        "method_version": "1.0.0",
+        "inputs": {
+          "message": "child failed",
+          "level": "error",
+          "data": {
+            "$ref": "nodes.call_child.error"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": {
+          "result": {
+            "$ref": "nodes.call_child.output.result"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end_error",
+      "node_type": "end",
+      "config": {
+        "output_mapping": {
+          "handled": true,
+          "error": {
+            "$ref": "nodes.call_child.error"
+          }
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "call_child"
+    },
+    {
+      "source": "call_child",
+      "source_port": "out",
+      "target": "on_success",
+      "target_port": "in"
+    },
+    {
+      "source": "call_child",
+      "source_port": "error",
+      "target": "on_error",
+      "target_port": "in"
+    },
+    {
+      "source": "on_success",
+      "source_port": "out",
+      "target": "end",
+      "target_port": "in"
+    },
+    {
+      "source": "on_error",
+      "source_port": "out",
+      "target": "end_error",
+      "target_port": "in"
+    }
+  ]
+}

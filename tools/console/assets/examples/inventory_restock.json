@@ -1,0 +1,111 @@
+{
+  "task_id": "inventory_restock",
+  "name": "Inventory restock (API + plugin methods)",
+  "version": "1.0.0",
+  "description": "API task that reads the current stock with inventory.query and applies a signed delta with inventory.update; the update node declares retry and relies on client_key idempotency.",
+  "input_schema": {
+    "type": "object",
+    "required": [
+      "sku",
+      "delta"
+    ],
+    "properties": {
+      "sku": {
+        "type": "string",
+        "minLength": 1
+      },
+      "delta": {
+        "type": "integer"
+      }
+    }
+  },
+  "output_schema": {
+    "type": "object"
+  },
+  "entry_node_id": "start",
+  "trigger_types": [
+    "api"
+  ],
+  "settings": {
+    "timeout": 60
+  },
+  "metadata": {
+    "example": true,
+    "category": "plugin",
+    "requires_plugin": "inventory@1.0.0"
+  },
+  "nodes": [
+    {
+      "node_id": "start",
+      "node_type": "start",
+      "config": {}
+    },
+    {
+      "node_id": "query_inventory",
+      "node_type": "method",
+      "name": "Read current stock",
+      "config": {
+        "method_id": "inventory.query",
+        "method_version": "1.0.0",
+        "inputs": {
+          "sku": {
+            "$ref": "input.sku"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "update_inventory",
+      "node_type": "method",
+      "name": "Apply stock delta",
+      "config": {
+        "method_id": "inventory.update",
+        "method_version": "1.0.0",
+        "inputs": {
+          "sku": {
+            "$ref": "input.sku"
+          },
+          "delta": {
+            "$ref": "input.delta"
+          }
+        },
+        "retry": {
+          "max_attempts": 2,
+          "delay_seconds": 1,
+          "retry_on": [
+            "execution_error",
+            "timeout"
+          ]
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": {
+          "before": {
+            "$ref": "nodes.query_inventory.output"
+          },
+          "after": {
+            "$ref": "nodes.update_inventory.output"
+          }
+        }
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "start",
+      "target": "query_inventory"
+    },
+    {
+      "source": "query_inventory",
+      "target": "update_inventory"
+    },
+    {
+      "source": "update_inventory",
+      "target": "end"
+    }
+  ]
+}

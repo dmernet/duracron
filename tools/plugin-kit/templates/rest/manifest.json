@@ -1,0 +1,43 @@
+{
+  "plugin_id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "__VERSION__",
+  "description": "__DESCRIPTION__",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [
+    {
+      "method_id": "__PLUGIN_ID__.request",
+      "name": "REST request",
+      "version": "__VERSION__",
+      "description": "Call an HTTP(S) endpoint with a reusable connector and return status, headers and body. For a one-off request prefer the built-in core.http method; generate a connector when a team needs stable authentication or normalized responses.",
+      "entrypoint": "methods.request:execute",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string", "description": "Absolute http:// or https:// URL." },
+          "method": { "type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"], "default": "GET" },
+          "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+          "body": {},
+          "timeout": { "type": "number", "minimum": 1, "maximum": 60, "default": 15 }
+        },
+        "required": ["url"],
+        "additionalProperties": false
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": { "type": "boolean" },
+          "status": { "type": "integer" },
+          "body": {},
+          "headers": { "type": "object" }
+        },
+        "required": ["ok", "status", "body"]
+      },
+      "timeout": 20,
+      "retry_policy": { "max_attempts": 1, "delay_seconds": 0 },
+      "idempotency": "client_key",
+      "side_effect": true
+    }
+  ]
+}

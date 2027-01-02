@@ -1,0 +1,23 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Examples · DuraCron Console</title>
+<style>body{font:16px/1.6 system-ui;max-width:48rem;margin:3rem auto;padding:0 1rem;color:#203047}a{color:#165db9}li{margin-bottom:.8rem}</style>
+<a href="/">Back to Console</a><h1>Examples</h1>
+<p>Download sample files here. Connect to an instance to create drafts or upload plugins.</p>
+<h2>Plugins</h2><ul>
+<li><a download href="duracron_comms.zip">duracron_comms.zip</a></li>
+<li><a download href="duracron_data.zip">duracron_data.zip</a></li>
+<li><a download href="inventory_plugin.zip">inventory_plugin.zip</a></li>
+</ul><h2>Tasks</h2><ul>
+<li><a download href="if_case_routing.json">if_case_routing.json</a><br>Demonstrates condition.if (&gt;= 100 -&gt; manual review) then condition.case on the amount bucket.</li>
+<li><a download href="loop_items.json">loop_items.json</a><br>for_each loop over input.items; each iteration reshapes loop.item / loop.index and the loop output aggregates all iteration results.</li>
+<li><a download href="parallel_fanout.json">parallel_fanout.json</a><br>Two parallel branches (billing + notification) join at parallel.join; the join output exposes per-branch status/output/error.</li>
+<li><a download href="scheduled_report.json">scheduled_report.json</a><br>Schedule-triggered task: waits briefly, writes a structured log and maps the Run id into its output.</li>
+<li><a download href="simple_echo.json">simple_echo.json</a><br>Receives API or Webhook input, reshapes it with core.json_transform and commits an HTTP Response node.</li>
+<li><a download href="step_data_passing.json">step_data_passing.json</a><br>Minimal two-step example of cross-step data passing: the query step reshapes Run input into nodes.query.output, and the use step reads it via {&quot;$ref&quot;: &quot;nodes.query.output...&quot;}.</li>
+<li><a download href="subflow_child.json">subflow_child.json</a><br>Child task called by subflow_parent; normalizes input.text and maps its final output.</li>
+<li><a download href="subflow_parent.json">subflow_parent.json</a><br>Calls subflow_child@1.0.0 as an independent Child Run; failure_policy=handle_error routes child failures to the &#x27;error&#x27; outlet.</li>
+<li><a download href="inventory_low_stock_report.json">inventory_low_stock_report.json</a><br>Lists low-stock SKUs through inventory.list, loops over the returned items, and returns a shaped report.</li>
+<li><a download href="inventory_restock.json">inventory_restock.json</a><br>API task that reads the current stock with inventory.query and applies a signed delta with inventory.update; the update node declares retry and relies on client_key idempotency.</li>
+<li><a download href="inventory_webhook.json">inventory_webhook.json</a><br>Webhook task: queries inventory through the inventory plugin, commits the HTTP Response node early, then adjusts stock in the background.</li>
+</ul></html>

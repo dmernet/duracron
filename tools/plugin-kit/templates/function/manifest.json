@@ -1,0 +1,26 @@
+{
+  "manifest_version": 2,
+  "plugin_id": "__PLUGIN_ID__",
+  "name": "__PLUGIN_NAME__",
+  "version": "__VERSION__",
+  "description": "__DESCRIPTION__",
+  "engine_api_version": "^1.0",
+  "entrypoint": "__init__.py",
+  "methods": [],
+  "functions": [
+    {
+      "function_id": "__PLUGIN_ID__.slugify",
+      "version": "__VERSION__",
+      "description": "Convert text to a lowercase hyphenated slug.",
+      "entrypoint": "functions.text:slugify",
+      "parameters": [
+        { "name": "value", "schema": { "type": "string", "minLength": 1 } }
+      ],
+      "return_schema": { "type": "string" },
+      "errors": ["FUNCTION_ARGUMENT_INVALID"],
+      "examples": [
+        { "args": ["Hello World"], "result": "hello-world" }
+      ]
+    }
+  ]
+}

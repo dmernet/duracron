@@ -1,0 +1,77 @@
+{
+  "task_id": "step_data_passing",
+  "name": "Pass data between steps with $ref",
+  "version": "1.0.0",
+  "description": "Minimal two-step example of cross-step data passing: the query step reshapes Run input into nodes.query.output, and the use step reads it via {\"$ref\": \"nodes.query.output...\"}.",
+  "input_schema": {
+    "type": "object",
+    "required": ["order_id", "customer", "amount"],
+    "properties": {
+      "order_id": { "type": "string" },
+      "customer": {
+        "type": "object",
+        "required": ["name"],
+        "properties": { "name": { "type": "string" } }
+      },
+      "amount": { "type": "number" }
+    }
+  },
+  "output_schema": { "type": "object" },
+  "entry_node_id": "start",
+  "trigger_types": ["api"],
+  "settings": { "timeout": 60 },
+  "metadata": { "example": true, "category": "data-passing" },
+  "nodes": [
+    { "node_id": "start", "node_type": "start", "config": {} },
+    {
+      "node_id": "query",
+      "node_type": "method",
+      "name": "Reshape Run input",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": { "$ref": "input" },
+          "mapping": {
+            "order_id": "order_id",
+            "customer": "customer.name",
+            "amount": "amount"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "use",
+      "node_type": "method",
+      "name": "Consume previous step output",
+      "config": {
+        "method_id": "core.json_transform",
+        "method_version": "1.0.0",
+        "inputs": {
+          "data": {
+            "order": { "$ref": "nodes.query.output" },
+            "order_id": { "$ref": "nodes.query.output.order_id" },
+            "amount": { "$ref": "nodes.query.output.amount" }
+          },
+          "mapping": {
+            "reference": "order_id",
+            "total": "amount",
+            "customer": "order.customer"
+          }
+        }
+      }
+    },
+    {
+      "node_id": "end",
+      "node_type": "end",
+      "config": {
+        "output_mapping": { "result": { "$ref": "nodes.use.output" } }
+      }
+    }
+  ],
+  "edges": [
+    { "source": "start", "source_port": "out", "target": "query", "target_port": "in" },
+    { "source": "query", "source_port": "out", "target": "use", "target_port": "in" },
+    { "source": "use", "source_port": "out", "target": "end", "target_port": "in" }
+  ]
+}
